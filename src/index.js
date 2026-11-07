@@ -121,6 +121,7 @@ export function apply(ctx, config) {
         },
       },
       base_branch: { type: 'string', description: '基线分支；缺省用当前分支' },
+      force: { type: 'boolean', description: '旧战役未结案时是否强制另起新战役（旧状态保留，默认 false）' },
       repo: { type: 'string', description: '仓库路径；缺省用会话工作目录' },
     },
     output: textOutput,
@@ -131,6 +132,7 @@ export function apply(ctx, config) {
         invariants: args.invariants,
         batches: (args.batches ?? []).map((batch) => ({ ...batch, requireMutation: batch.require_mutation })),
         baseBranch: args.base_branch,
+        force: args.force === true,
       })
       logger('info', `campaign ${campaign.id} created at ${repo}`)
       return [
@@ -388,6 +390,9 @@ export function apply(ctx, config) {
         `战役 ${campaign.id} 已结案。`,
         `- docs(status) 提交: ${result.commit ?? '(无需提交)'}`,
         `- 清理 worktree: ${result.removed.length ? result.removed.join(', ') : '(无)'}`,
+        ...(result.cleanupFailures?.length
+          ? [`- 清理失败（不影响结案）: ${result.cleanupFailures.join(' | ')}；请手动删除残留目录或运行 git worktree prune`]
+          : []),
         `- 审计: PASS（证据 ${result.audit.evidenceCount} 条）`,
       ].join('\n')
     },

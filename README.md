@@ -83,32 +83,45 @@ sequenceDiagram
 
 ```
 <repo>/
-  .battle/                     # 状态目录，自动写进 .git/info/exclude，不污染 git status
-    campaign.json              # 战役状态机（批次/分支/baseCommit/阶段）
-    briefs/<batch>.md          # 战术指令包
-    evidence/index.json        # 证据台账（探针/变异/合流）
-    evidence/logs/*.log        # 原始输出 + sha256（用于完整性校验）
-    worktrees/<batch>/         # git worktree（隔离分支 agent/batch-<id>）
-    audit.json / report.json
+  .battle/                                   # 状态目录，自动写进 .git/info/exclude
+    current.json                             # 当前战役指针（v2）
+    campaigns/<campaign-id>/                 # 每个战役独立目录：历史永不覆盖
+      campaign.json                          # 状态机（批次/分支/baseCommit/阶段）
+      briefs/<batch>.md                      # 战术指令包
+      evidence/index.json                    # 证据台账（探针/变异/合流）
+      evidence/logs/*.log                    # 原始输出 + sha256（完整性校验）
+      audit.json / report.json
+    worktrees/<campaign-short>/<batch>/      # git worktree（隔离分支）
   docs(status)/
-    BATTLE-<id>-ANALYSIS.md    # 高信噪比战报；battle_seal 时提交到基线分支
+    BATTLE-<id>-ANALYSIS.md                  # 高信噪比战报；battle_seal 时提交到基线分支
 ```
 
 ---
 
 ## 2. 安装与注入
 
-本环境（已装配 `dsh-super-injector`）直接注入，无需重启：
+两种装配方式（当前环境两者都已生效）：
+
+**A. 作为 profile bundle 持久安装（推荐，设置页可见/可管理）**
+
+```text
+dev_install_package D:/Projects/dsh-battle-tiers
+```
+
+会把它写进 profile 的 `dependencies` + `dsh.profile.bundles`，于是：
+**设置 → 插件** 列表里出现 `@dsh-external/dsh-battle-tiers`，重启后由 bundles 正常装配。
+
+**B. 运行时注入（开发期快速迭代）**
 
 ```text
 dev_inject_plugin D:/Projects/dsh-battle-tiers
 ```
 
-注入后：
+注入/装配完成后：
 
 - Host 工具：`battle_init` … `battle_seal`、`battle_tiers_info`（11 个）
 - 运行时注册三个预设（模式选择器 / 设置 → Agent 预设 可见）
-- 重启后由 injector 的 registry 自动恢复；卸载：`dev_uninject_plugin dsh-battle-tiers`
+- 卸载：`dev_uninject_plugin dsh-battle-tiers`
 
 自检：
 
@@ -226,6 +239,9 @@ dsh-battle-tiers/
   - 反作弊实测：篡改一条证据日志后 `battle_audit` 立即 `REJECT / EVIDENCE_TAMPERED`；
     恢复后重新审计 PASS 并结案。
   - 预设健康：`battle_tiers_info` → `battle-commander / battle-lead / battle-worker` 全部 healthy。
+- 故障回归：`node test/regression.mjs` → **ALL PASS**，覆盖两类真实故障：
+  - 外部实现写入的 `campaign.json`（stage=sealed、批次无 `worktree` 字段）不再触发 `paths[1] TypeError`；
+  - `.battle` 被 WSL 进程锁定（`wslhost.exe`）时，新的 v2 布局仍可创建战役；旧版本会递归删除 `.battle` 而 EPERM。
 
 ---
 
@@ -239,7 +255,12 @@ dsh-battle-tiers/
 - **合流失败不自动回滚**：冲突会 `merge --abort`；合流后验收失败会保留 merge commit 并停止，
   由副指挥官显式处理（避免自动 reset 破坏工作区）。
 - **审计只核对台账与证据文件**，不判断业务正确性；不变量是否写对，仍取决于主指挥官的架构判断。
-- **多战役**：同一仓库同一时间只保留一个 `.battle`；`battle_init` 遇到未结案战役会拒绝覆盖。
+- **多战役**：`battle_init` 默认拒绝在有未结案战役时覆盖；`battle_init(force:true)` 可另起新战役。
+  每个战役的状态在 `.battle/campaigns/<id>/` 独立保存，**init 永不递归删除 `.battle`**（这是 EPERM 的根因修复）。
+- **外部/旧版 campaign.json 兼容**：缺少 `worktree` 字段的批次会按 `id` 派生路径，不再抛 `paths[1] TypeError`；
+  `stage` 为 `sealed/done/archived` 均视为终态。
+- **文件被占用（WSL/编辑器/残留进程锁目录）**：初始化不再依赖删除/重命名 `.battle`，因此锁住目录也能建新战役；
+  `battle_seal` 清理 worktree 失败只作为 warning 返回，不影响结案。
 
 ---
 
