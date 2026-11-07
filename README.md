@@ -1,0 +1,250 @@
+# dsh-battle-tiers — 三层异构指挥体系
+
+把「人类 → 主指挥官（盲态）→ 副指挥官（Tech Lead）→ 子代理（Worktree 隔离）」这套调度，
+做成了 **DSH 插件 + 三个可运行时注册的 Agent 预设 + 11 个 `battle_*` 工具**。
+
+它不只是提示词分层：**信息防火墙是物理的**（主指挥官预设不挂文件/命令工具），
+**反幻觉是机械的**（探针退出码 + 输出哈希 + 变异检查 + 零信任审计），
+**隔离是真的**（Git worktree / `agent/batch-*` 分支 / merge train）。
+
+---
+
+## 1. 架构
+
+```mermaid
+flowchart TB
+    Human["👤 人类统帅<br/>提出工程目标 / 关键拍板"]:::human
+    Commander["👑 主指挥官 · battle-commander<br/>纯状态机 & 逻辑审讯官<br/>❌ 无 fs / bash 工具（物理防火墙）<br/>✅ 维护不变量 · 审讯战报 · 猎杀 no-op"]:::claude
+    Firewall["🛡️ 信息防火墙<br/>⬇️ 战术指令包：批次边界 / 不变量 / 验收<br/>⬆️ 压缩战报：退出码 / 哈希 / 缺口"]
+    Deputy["⚔️ 副指挥官 · battle-lead<br/>读源码 / 评耦合 / 派发或单刷<br/>统管证据台账与 merge train"]:::lead
+    WorkerA["🤖 子代理 · battle-worker<br/>agent/batch-a · 独立 worktree"]:::worker
+    WorkerB["🤖 子代理 · battle-worker<br/>agent/batch-b · 独立 worktree"]:::worker
+    Solo["🛠️ 副指挥官亲自单刷<br/>agent/batch-c · 高耦合深水区"]:::lead
+    Bus["📦 唯一事实来源：Git + 证据台账<br/>probe 退出码/哈希 · mutation 击杀 · merge 证据<br/>docs(status)/BATTLE-*-ANALYSIS.md"]:::bus
+
+    Human <--> Commander
+    Commander --> Firewall --> Deputy
+    Deputy -->|低耦合：battle_dispatch spawn| WorkerA
+    Deputy -->|低耦合：battle_dispatch spawn| WorkerB
+    Deputy -->|高耦合：亲自下场| Solo
+    WorkerA & WorkerB & Solo --> Bus
+    Bus -.->|battle_report / battle_audit| Deputy
+    Deputy -.->|呈交压缩战报| Firewall
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Me as 👤 人类
+    participant C as 👑 主指挥官 battle-commander
+    participant L as ⚔️ 副指挥官 battle-lead
+    participant S as 🤖 子代理 battle-worker
+    participant G as 📦 Git + 证据台账
+
+    Me->>C: 阶段目标（人类意图）
+    C->>G: battle_init（不变量 C1~C5 / 批次 A/B/C / 验收）
+    C->>L: subagent 下战役 id + 战术要求
+    activate L
+    L->>G: battle_status / battle_brief
+    alt 低耦合批次
+        L->>S: battle_dispatch spawn=true（worktree + BRIEF + 子代理）
+        activate S
+        S->>G: battle_probe（修复前失败 → 修复 → 通过）+ battle_mutation（击杀）+ commit
+        S-->>L: 完成通知（改动/commit/退出码/变异结论）
+        deactivate S
+    else 强耦合批次
+        L->>G: 亲自在 agent/batch-* 修复 + probe + mutation
+    end
+    L->>G: battle_merge（merge --no-ff，每批跑验收并记录证据）
+    L->>G: battle_report（docs(status) 战报）
+    L-->>C: 呈交压缩战报（不含源码/原始日志）
+    deactivate L
+    activate C
+    Note over C: 零信任审讯：不变量覆盖？<br/>变异是否击杀？证据哈希是否完整？
+    C->>G: battle_audit → PASS / REJECT
+    C->>G: battle_seal（审计 PASS 才允许结案）
+    deactivate C
+```
+
+### 三个预设
+
+| 预设 id | 角色 | 工具（预设内） | 说明 |
+|---|---|---|---|
+| `battle-commander` | 主指挥官 | persona + `subagent`(默认 child = battle-lead) + `ask_user` + `todo` | **无 `read`/`write`/`bash`/`grep`**，源码防火墙是物理的 |
+| `battle-lead` | 副指挥官 | persona + fs/fs-search + bash/pwsh + jobs + todo + `subagent`(默认 child = battle-worker) + skill | 读全量源码/日志，决定派发或单刷 |
+| `battle-worker` | 子代理 | persona + fs/fs-search + bash/pwsh + todo | 在 worktree 内执行单一批次，不派发、不合流 |
+
+`battle_*` 工具注册在 Host 层，所以 **三个角色都能调用证据类工具**；区别在于
+主指挥官没有源码读取工具，副指挥官/子代理才有。模型本身不限定：在新建会话时选择
+任意模型路由即可（推荐主指挥官用最强模型、副指挥官/子代理用 DeepSeek；当前环境
+只有 `opencode-go/deepseek-v4.1-flash` 时三者同模型，但权限与提示词分层不变）。
+
+### 证据总线（唯一事实来源）
+
+```
+<repo>/
+  .battle/                     # 状态目录，自动写进 .git/info/exclude，不污染 git status
+    campaign.json              # 战役状态机（批次/分支/baseCommit/阶段）
+    briefs/<batch>.md          # 战术指令包
+    evidence/index.json        # 证据台账（探针/变异/合流）
+    evidence/logs/*.log        # 原始输出 + sha256（用于完整性校验）
+    worktrees/<batch>/         # git worktree（隔离分支 agent/batch-<id>）
+    audit.json / report.json
+  docs(status)/
+    BATTLE-<id>-ANALYSIS.md    # 高信噪比战报；battle_seal 时提交到基线分支
+```
+
+---
+
+## 2. 安装与注入
+
+本环境（已装配 `dsh-super-injector`）直接注入，无需重启：
+
+```text
+dev_inject_plugin D:/Projects/dsh-battle-tiers
+```
+
+注入后：
+
+- Host 工具：`battle_init` … `battle_seal`、`battle_tiers_info`（11 个）
+- 运行时注册三个预设（模式选择器 / 设置 → Agent 预设 可见）
+- 重启后由 injector 的 registry 自动恢复；卸载：`dev_uninject_plugin dsh-battle-tiers`
+
+自检：
+
+```text
+battle_tiers_info()          # 三个预设 healthy / broken 原因
+node test/e2e.mjs            # 纯核心引擎端到端（不需要宿主）
+```
+
+也提供 bundle 形态（`cordis.patch.yml`），可在其它环境用 `plugin_manager install_bundle`
+持久装配；源码构建：
+
+```bash
+bash scripts/build.sh        # node --check + src → lib + 依赖 junction
+```
+
+---
+
+## 3. 使用流程（主指挥官视角）
+
+1. 新建会话，模式选择 **主指挥官 · Blind Commander**。
+2. 说出目标。主指挥官调用 `battle_init` 固化：
+
+   ```text
+   battle_init(
+     goal: "把 Mixin 重织入修好并锁定 L0 不漂移",
+     invariants: [{ id: "C1", statement: "..." }, ...],
+     batches: [
+       { id: "A", coupling: "low",  scope: ["src/mixin/"], acceptance: ["./gradlew test --tests MixinTest"], invariants: ["C1"] },
+       { id: "B", coupling: "high", scope: ["src/core/"],  acceptance: ["./gradlew test"], invariants: ["C2"] }
+     ]
+   )
+   ```
+
+3. 主指挥官用 `subagent` 把战役 id 交给副指挥官（默认 child 预设 `battle-lead`）。
+4. 副指挥官：`battle_status` → `battle_brief` → `battle_dispatch(spawn: true)` 并行派发低耦合批次，
+   高耦合批次亲自在 worktree 单刷；每个修复跑 `battle_probe`，关键修复跑 `battle_mutation`。
+5. 副指挥官：`battle_merge`（merge --no-ff + 逐批验收）→ `battle_report` 呈交战报。
+6. 主指挥官：`battle_audit` 机械审计 → `battle_seal` 结案（REJECT 则按阻断项打回）。
+
+> 提示词已经写进预设：主指挥官被要求「不索要源码、只认退出码/哈希、追问 no-op、要求
+> 变异检查」；副指挥官被要求「压缩信息、显式暴露缺口、不掩盖弱测试」；子代理被要求
+> 「只改边界内文件、先读 BRIEF、证据真实执行、不粘贴大段日志」。
+
+---
+
+## 4. 工具参考
+
+| 工具 | 作用 | 关键参数 | 返回 |
+|---|---|---|---|
+| `battle_init` | 建立战役、写 `.battle/campaign.json` | `goal`, `invariants[]`, `batches[]`, `base_branch?`, `repo?` | 压缩状态 + 下一步 |
+| `battle_status` | 读战役状态/缺口 | `repo?` | markdown 摘要 |
+| `battle_brief` | 生成战术指令包 | `batch`, `repo?` | BRIEF 全文 + 路径 |
+| `battle_dispatch` | 建 worktree + 分支 + BRIEF，可选拉起子代理 | `batch`/`batches[]`, `spawn=true`, `base?` | 分支/worktree/childId |
+| `battle_probe` | 运行探针、记账 | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `timeout_ms?`, `shell?` | 退出码/哈希/日志路径 |
+| `battle_mutation` | 变异检查（反向应用修复） | `batch`, `test_cmd`, `paths[]`（仅实现文件）, `base_commit?` | killed / 基线→变异退出码 / 恢复校验 |
+| `battle_merge` | 梯队合流 + 逐批验收 | `batches[]?` | 每批 merge commit / 失败点 |
+| `battle_report` | 生成 `docs(status)` 战报 | `repo?`, `write?` | 压缩战报 markdown |
+| `battle_audit` | 零信任机械审计 | `repo?` | PASS/REJECT + 阻断项 |
+| `battle_seal` | 审计通过后提交战报 + 清 worktree | `cleanup?` | commit / 清理清单 |
+| `battle_tiers_info` | 预设健康诊断 + 战役概览 | `repo?` | 预设 healthy/broken |
+
+所有工具都做了 **worktree 感知**：子代理在 `.battle/worktrees/<batch>` 内调用时，
+会自动通过 `git-common-dir` 回溯到持有 `.battle/` 的主仓库；批次 id 大小写不敏感。
+
+---
+
+## 5. 反幻觉 / 反 no-op 机制
+
+`battle_audit` 会逐条机械核对（不看源码，只看台账）：
+
+| 检查 | 阻断级别 | 说明 |
+|---|---|---|
+| `NO_EVIDENCE` | blocking | 台账为空 |
+| `NO_PASSING_PROBE` | blocking | 批次没有「期望成功且确实成功」的探针（`expect_exit ≠ 0` 的探针只算失败现场，不算正证据） |
+| `MUTATION_SURVIVED` | blocking | 关键修复无法被变异检查击穿（弱测试 / no-op） |
+| `RESTORE_FAILED` | blocking | 变异检查恢复失败（工作区可能残留变异） |
+| `NOOP_BRANCH` | blocking | 分支相对基线零提交（空分支） |
+| `NOT_MERGED` / `NO_MERGE_EVIDENCE` | blocking | 未合流 / 缺 merge 证据 |
+| `INVARIANT_UNCOVERED` | blocking | 不变量没有任何正证据覆盖 |
+| `EVIDENCE_TAMPERED` | blocking | 证据日志 sha256 与台账不符（篡改） |
+| `OUT_OF_SCOPE` | warning | 改动文件超出批次 `scope` |
+| `TIMEOUT_EVIDENCE` | warning | 存在超时探针，需人工复核 |
+
+变异检查的做法：取批次分支相对 `baseCommit` 的修复 diff（可用 `paths` 限定），
+`git apply -R` 反向应用（等价于注释掉修复）→ 跑测试必须失败 → 正向恢复并校验
+diff 哈希一致 → 只有「基线通过 + 变异失败 + 恢复一致」才记 `killed`。
+
+---
+
+## 6. 工程结构
+
+```
+dsh-battle-tiers/
+├── src/
+│   ├── core.js       # 纯 Node 核心引擎（状态机 / git / 证据 / 审计 / 结案）
+│   ├── prompts.js    # 三个角色预设 + 人格提示词
+│   └── index.js      # DSH 插件入口：11 个 battle_* 工具 + 运行时注册预设
+├── lib/              # 构建产物（注入时读取）
+├── scripts/build.sh  # node --check + 拷贝 + 依赖 junction
+├── test/e2e.mjs      # 核心引擎端到端自测（临时 git 仓库）
+├── cordis.patch.yml  # bundle 形态的 Host 插件行
+└── package.json
+```
+
+---
+
+## 7. 验收记录（本机实测）
+
+- 核心引擎端到端：`node test/e2e.mjs` → **ALL PASS**（init → worktree → 修复前失败探针 →
+  修复 → 通过探针 → 变异击杀 → 未合流审计 REJECT → merge → report → audit PASS → seal）。
+- 真实会话战役：`D:/Projects/battle-demo`，战役 `battle-20261107032809-e5e3`
+  - 主指挥官建战役 → 派发批次 A（自动拉起 `battle-worker` 子代理）→ 子代理修复 + 探针 +
+    变异击杀 + commit → 副指挥官亲自处理批次 B → 合流 A/B（`merge: batch A/B`）→
+    战报 → 审计 PASS（证据 11 条）→ 结案提交 `docs(status): battle ...`。
+  - 反作弊实测：篡改一条证据日志后 `battle_audit` 立即 `REJECT / EVIDENCE_TAMPERED`；
+    恢复后重新审计 PASS 并结案。
+  - 预设健康：`battle_tiers_info` → `battle-commander / battle-lead / battle-worker` 全部 healthy。
+
+---
+
+## 8. 已知限制
+
+- **预设是运行时注册的**：插件卸载/未注入时预设消失；新会话才看得到（已运行会话保留旧组合）。
+- **主指挥官防火墙是工具级，不是安全沙箱**：它没有 fs/bash 工具，但 `battle_*` 工具本身会写仓库文件；
+  不要把不可信提示词交给它。
+- **变异检查的 `paths` 必须只含实现文件**：若包含测试文件，反向应用会连测试一起移除，结论失真。
+- **探针默认 shell**：Windows 上默认走系统 shell（cmd）；需要 bash 语义时显式传 `shell: "bash"`。
+- **合流失败不自动回滚**：冲突会 `merge --abort`；合流后验收失败会保留 merge commit 并停止，
+  由副指挥官显式处理（避免自动 reset 破坏工作区）。
+- **审计只核对台账与证据文件**，不判断业务正确性；不变量是否写对，仍取决于主指挥官的架构判断。
+- **多战役**：同一仓库同一时间只保留一个 `.battle`；`battle_init` 遇到未结案战役会拒绝覆盖。
+
+---
+
+## 9. 设计参照
+
+- 官方文档：`deepseek-ai/deepseek-harness` 的 `docs/subsystems/{tools,subagent,agent-team}.md`、
+  `docs/cookbook/adding-a-tool.md`、`docs/upgrade-guide/.../subagent-preset-composition/`。
+- 生态参考：`dsh-preset-bridge`（运行时注册预设的可用姿势）、`dsh-super-injector`（注入/热重载）。

@@ -1,0 +1,6 @@
+# dsh-battle-tiers bundle 层：插入 Host 插件行。
+# 插件在激活时注册 11 个 battle_* 工具与 3 个角色预设（battle-commander / battle-lead / battle-worker）。
+- insert:
+    - id: dsh-battle-tiers
+      name: '@dsh-external/dsh-battle-tiers'
+      config: {}
