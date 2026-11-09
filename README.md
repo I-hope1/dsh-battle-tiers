@@ -1,6 +1,6 @@
 # dsh-battle-tiers — 三层异构指挥体系
 
-把「人类 → 主指挥官（盲态）→ 副指挥官（Tech Lead）→ 子代理（Worktree 隔离）」这套调度，
+把「人类 → 主指挥官（盲态）→ 副指挥官（Tech Lead）→ 批次执行者（Agent Team 成员 / Worktree 隔离）」这套调度，
 做成了 **DSH 插件 + 三个可运行时注册的 Agent 预设 + 12 个 `battle_*` 工具**。
 
 它不只是提示词分层：**信息防火墙是物理的**（主指挥官预设不挂文件/命令工具），
@@ -65,6 +65,20 @@ sequenceDiagram
     C->>G: battle_seal（审计 PASS 才允许结案）
     deactivate C
 ```
+
+### Agent Team 集成（可管理、可计数）
+
+`battle_dispatch(spawn:true)` 在检测到 Agent Teams 服务时，通过 `agentTeams.spawnTeammate` 把批次执行者
+派成 **durable teammate**，而不是裸 subagent：
+
+- **计入成员**：出现在「智能体团队」面板的成员列表，`list_agents` 可见；
+- **可管理**：`send_message` 指挥 / 追问、`wait_agent` 等待、`interrupt_agent` 打断；
+- **可计数**：每个批次自动创建一条共享任务（`team_task_* `，带 `write_scopes`），成员名与任务 id 记录在
+  `campaign.json` 的 `teamMember` / `teamTaskId`，`battle_status` 的“子代理”列显示 `team:<name>`；
+- **可回退**：没有 Team 服务（或 `mode:"subagent"`）时退回 `battle-worker` 子代理，行为与旧版一致；
+- **角色边界**：主指挥官 → 副指挥官仍走 `subagent`（副指挥官需要独立 `battle-lead` 预设，不能靠 teammate 继承）；
+  副指挥官 → 批次执行者走 Team。teammate 会继承派发者的工具组合，因此派发提示词会明确写死
+  “只在自己的 worktree 绝对路径内工作、不派发、不合流”。
 
 ### 三个预设
 
@@ -160,7 +174,7 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
    ```
 
 3. 主指挥官用 `subagent` 把战役 id 交给副指挥官（默认 child 预设 `battle-lead`）。
-4. 副指挥官：`battle_status` → `battle_brief` → `battle_dispatch(spawn: true)` 并行派发低耦合批次，
+4. 副指挥官：`battle_status` → `battle_brief` → `battle_dispatch(spawn: true)` 并行派发低耦合批次（执行者作为 Agent Team 成员 + 共享任务），
    高耦合批次亲自在 worktree 单刷；每个修复跑 `battle_probe`，关键修复跑 `battle_mutation`。
 5. 副指挥官：`battle_merge`（merge --no-ff + 逐批验收）→ `battle_report` 呈交战报。
 6. 主指挥官：`battle_audit` 机械审计 → `battle_seal` 结案（REJECT 则按阻断项打回）。
@@ -178,7 +192,7 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
 | `battle_init` | 建立战役、写 `.battle/campaign.json` | `goal`, `invariants[]`, `batches[]`（每批可带 `shell` / `env` / `command_prefix`）, `base_branch?`, `repo?` | 压缩状态 + 下一步 |
 | `battle_status` | 读战役状态/缺口 | `repo?` | markdown 摘要 |
 | `battle_brief` | 生成战术指令包 | `batch`, `repo?` | BRIEF 全文 + 路径 |
-| `battle_dispatch` | 建 worktree + 分支 + BRIEF，可选拉起子代理 | `batch`/`batches[]`, `spawn=true`, `base?` | 分支/worktree/childId |
+| `battle_dispatch` | 建 worktree + 分支 + BRIEF；spawn 时拉起 **durable Team 成员**（无 Team 服务回退子代理），并自动建共享任务 | `batch`/`batches[]`, `spawn=true`, `mode?(auto/team/subagent)`, `base?` | 分支/worktree/成员名/任务 id |
 | `battle_probe` | 运行探针、记账 | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `timeout_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（harness-error / stale / dirty）/ 日志路径 |
 | `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（logic）, `combine?`, `paths[]`（revert，仅实现文件）, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 恢复校验 |
 | `battle_merge` | 梯队合流 + 逐批验收 | `batches[]?` | 每批 merge commit / 失败点 |
@@ -188,7 +202,7 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
 | `battle_seal` | 审计通过后提交战报 + 清 worktree | `cleanup?` | commit / 清理清单 |
 | `battle_tiers_info` | 预设健康诊断 + 战役概览 | `repo?` | 预设 healthy/broken |
 
-所有工具都做了 **worktree 感知**：子代理在 `.battle/worktrees/<batch>` 内调用时，
+所有工具都做了 **worktree 感知**：执行者在 `.battle/worktrees/<batch>` 内调用时，
 会自动通过 `git-common-dir` 回溯到持有 `.battle/` 的主仓库；批次 id 大小写不敏感。
 
 ---
@@ -273,7 +287,7 @@ dsh-battle-tiers/
 - 核心引擎端到端：`node test/e2e.mjs` → **ALL PASS**（init → worktree → 修复前失败探针 →
   修复 → 通过探针 → 变异击杀 → 未合流审计 REJECT → merge → report → audit PASS → seal）。
 - 真实会话战役：`D:/Projects/battle-demo`，战役 `battle-20261107032809-e5e3`
-  - 主指挥官建战役 → 派发批次 A（自动拉起 `battle-worker` 子代理）→ 子代理修复 + 探针 +
+  - 主指挥官建战役 → 派发批次 A（自动拉起批次执行者）→ 执行者修复 + 探针 +
     变异击杀 + commit → 副指挥官亲自处理批次 B → 合流 A/B（`merge: batch A/B`）→
     战报 → 审计 PASS（证据 11 条）→ 结案提交 `docs(status): battle ...`。
   - 反作弊实测：篡改一条证据日志后 `battle_audit` 立即 `REJECT / EVIDENCE_TAMPERED`；
@@ -297,6 +311,9 @@ dsh-battle-tiers/
   不要把不可信提示词交给它。
 - **revert 的 `paths` 必须只含实现文件**：若包含测试文件，反向应用会连测试一起移除，结论失真；
   纯新增多文件批次请用 `strategy:"logic"` + `mutations`（`find` 必须在该文件中恰好出现一次）。
+- **teammate 继承派发者组合**：Agent Teams 的 `spawnTeammate` 不支持 per-child 预设选择，批次执行者会继承
+  副指挥官（或当前会话）的工具组合；身份靠派发提示词约束（只做批次、不派发、不合流）。需要独立
+  `battle-worker` 预设时用 `battle_dispatch(mode:"subagent")`。
 - **探针默认 shell**：Windows 上默认走系统 shell（cmd）；需要 bash 语义时在 `battle_init` 的批次里
   设 `shell: "bash"`，或单次 `battle_probe(shell:"bash")`。批次也可设 `command_prefix`（如 `chcp 65001>nul &&`）与 `env`。
 - **合流失败不自动回滚**：冲突会 `merge --abort`；合流后验收失败会保留 merge commit 并停止，

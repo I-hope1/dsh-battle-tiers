@@ -425,6 +425,8 @@ function normalizeCampaign(campaign, repo) {
     mergedAt: batch?.mergedAt ?? null,
     mergeCommit: batch?.mergeCommit ?? null,
     spawnChildId: batch?.spawnChildId ?? null,
+    teamMember: batch?.teamMember ?? null,
+    teamTaskId: batch?.teamTaskId ?? null,
     briefPath: batch?.briefPath ?? null,
   }))
   campaign.stage = campaign.stage ?? 'planned'
@@ -591,6 +593,8 @@ export async function initCampaign(repo, input) {
       mergedAt: null,
       mergeCommit: null,
       spawnChildId: null,
+      teamMember: null,
+      teamTaskId: null,
       briefPath: null,
     }
   })
@@ -632,7 +636,7 @@ export function campaignSummary(repo, campaign) {
     `- 基线: ${campaign.baseBranch} @ ${shortSha(campaign.baseCommit)}`,
     `- 不变量: ${campaign.invariants.length ? campaign.invariants.map((i) => i.id).join(', ') : '(未声明)'}`,
     '',
-    '| 批次 | 耦合 | 状态 | 分支 | 验收 | 探针 | 变异击杀 | 子代理 |',
+    '| 批次 | 耦合 | 状态 | 分支 | 验收 | 探针 | 变异击杀 | 执行者 |',
     '| --- | --- | --- | --- | --- | --- | --- | --- |',
   ]
   for (const batch of campaign.batches) {
@@ -642,7 +646,7 @@ export function campaignSummary(repo, campaign) {
     const pass = probes.filter(isPositiveEvidence).length
     const killed = mutations.filter(isValidKill).length
     lines.push(
-      `| ${batch.id} | ${batch.coupling} | ${batch.status} | ${batch.branch} | ${batch.acceptance.length} | ${pass}/${probes.length} | ${killed}/${mutations.length} | ${batch.spawnChildId ? shortSha(batch.spawnChildId) : '-'} |`,
+      `| ${batch.id} | ${batch.coupling} | ${batch.status} | ${batch.branch} | ${batch.acceptance.length} | ${pass}/${probes.length} | ${killed}/${mutations.length} | ${batch.teamMember ? `team:${batch.teamMember}` : batch.spawnChildId ? shortSha(batch.spawnChildId) : '-'} |`,
     )
   }
   const invalidated = index.filter((record) => record.invalidated === true).length
