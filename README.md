@@ -70,9 +70,13 @@ sequenceDiagram
 
 | 预设 id | 角色 | 工具（预设内） | 说明 |
 |---|---|---|---|
-| `battle-commander` | 主指挥官 | persona + `subagent`(默认 child = battle-lead) + `ask_user` + `todo` | **无 `read`/`write`/`bash`/`grep`**，源码防火墙是物理的 |
-| `battle-lead` | 副指挥官 | persona + fs/fs-search + bash/pwsh + jobs + todo + `subagent`(默认 child = battle-worker) + skill | 读全量源码/日志，决定派发或单刷 |
-| `battle-worker` | 子代理 | persona + fs/fs-search + bash/pwsh + todo | 在 worktree 内执行单一批次，不派发、不合流 |
+| `battle-commander` | 主指挥官 | persona + compaction + `subagent`(默认 child = battle-lead) + `ask_user` + `todo` | **无 `read`/`write`/`bash`/`grep`**，源码防火墙是物理的 |
+| `battle-lead` | 副指挥官 | persona + compaction + fs/fs-search + bash/pwsh + jobs + todo + `subagent`(默认 child = battle-worker) + skill | 读全量源码/日志，决定派发或单刷 |
+| `battle-worker` | 子代理 | persona + compaction + fs/fs-search + bash/pwsh + todo | 在 worktree 内执行单一批次，不派发、不合流 |
+
+每个预设都挂了官方 standard 同款的 `compaction` group（`compaction-basic` + `command-compact` +
+`tool-result-pruner`）：**支持手动 `/compact`、自动压缩与超大工具结果裁剪**，长会话不会只涨不降。
+Host 平面把这些行置为 disabled，由预设自己拥有，因此漏挂就不会有 `/compact`。
 
 `battle_*` 工具注册在 Host 层，所以 **三个角色都能调用证据类工具**；区别在于
 主指挥官没有源码读取工具，副指挥官/子代理才有。模型本身不限定：在新建会话时选择

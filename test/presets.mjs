@@ -1,0 +1,54 @@
+/**
+ * 预设组合回归：三个 battle 预设都必须挂载 compaction（`/compact` + 自动压缩 + 结果裁剪）。
+ *
+ * 真实事故：预设只挂了 persona/工具行，漏了 compaction group。Host 平面把
+ * compaction-basic / command-compact / tool-result-pruner 置为 disabled（preset 拥有），
+ * 于是这些会话既没有手动 `/compact`，也没有自动压缩，上下文只涨不降。
+ * 这里机械校验声明组合，防止再次漏挂或重复挂载。
+ */
+import assert from 'node:assert/strict'
+import { PRESETS } from '../src/prompts.js'
+
+const COMPACTION_ROWS = ['compaction-basic', 'command-compact', 'tool-result-pruner']
+const REQUIRED = {
+  'battle-commander': { compaction: true, fs: false, shell: false },
+  'battle-lead': { compaction: true, fs: true, shell: true },
+  'battle-worker': { compaction: true, fs: true, shell: true },
+}
+
+function flatten(rows) {
+  const out = []
+  const walk = (list) => {
+    for (const row of list ?? []) {
+      if (row?.group === true) walk(row.config)
+      else if (row) out.push(row)
+    }
+  }
+  walk(rows)
+  return out
+}
+
+for (const preset of PRESETS) {
+  const ids = flatten(preset.plugins).map((row) => row.id)
+  const unique = new Set(ids)
+  assert.equal(ids.length, unique.size, `${preset.id}: 存在重复 row id: ${ids.filter((id, i) => ids.indexOf(id) !== i).join(', ')}`)
+
+  const expected = REQUIRED[preset.id]
+  assert.ok(expected, `未预期的预设: ${preset.id}`)
+
+  for (const id of COMPACTION_ROWS) {
+    assert.ok(ids.includes(id), `${preset.id}: 缺少 compaction 行 ${id}（会话将没有 /compact）`)
+  }
+  assert.equal(ids.includes('tool-fs'), expected.fs, `${preset.id}: tool-fs 可见性不符合预期`)
+  assert.equal(ids.includes('tool-bash') || ids.includes('tool-pwsh'), expected.shell, `${preset.id}: shell 工具可见性不符合预期`)
+  console.log(`✓ ${preset.id}：${ids.length} rows · compaction 完整（${COMPACTION_ROWS.join(' / ')}）`)
+}
+
+// 主指挥官防火墙：不得出现文件/命令/搜索工具
+const commanderIds = flatten(PRESETS.find((preset) => preset.id === 'battle-commander').plugins).map((row) => row.id)
+for (const forbidden of ['tool-fs', 'tool-fs-search', 'tool-bash', 'tool-pwsh', 'tool-jobs']) {
+  assert.ok(!commanderIds.includes(forbidden), `主指挥官不应有 ${forbidden}（物理信息防火墙）`)
+}
+console.log('✓ battle-commander：无文件/命令工具（信息防火墙保持）')
+
+console.log('\nPRESETS: ALL PASS')
