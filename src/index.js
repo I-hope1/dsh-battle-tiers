@@ -284,11 +284,25 @@ export function apply(ctx, config) {
   // ── 6. 变异检查 ──────────────────────────────────────────────
   register({
     name: 'battle_mutation',
-    description: '变异检查（反假阳性）：反向应用批次的修复 diff（只含 paths 指定的实现文件），证明测试必然失败，再恢复并校验 diff 哈希。killed=false 表示弱测试或 no-op。',
+    description: '变异检查（反假阳性）。默认 auto：修改既有实现走 revert（反向移除修复），纯新增多文件批次会判 unsuitable 并提示改用 logic。logic 用 mutations 在新增实现里做确定性改写（如 a+b→a-b），测试必须失败；跑完按原字节恢复。killed=false 表示弱测试/no-op。',
     parameters: {
       batch: { type: 'string', required: true, description: '批次 id' },
       test_cmd: { type: 'string', required: true, description: '用于击穿的测试命令' },
-      paths: { type: 'array', items: { type: 'string' }, description: '修复涉及的实现文件（不要包含测试文件）' },
+      strategy: { type: 'string', enum: ['auto', 'revert', 'logic'], description: 'auto（默认）/ revert（既有实现）/ logic（纯新增文件）' },
+      mutations: {
+        type: 'array',
+        description: 'logic 变异：在实现文件里做确定性改写（find 必须恰好出现 1 次）',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            path: { type: 'string', required: true, description: 'worktree 内相对路径（实现文件）' },
+            find: { type: 'string', required: true, description: '要替换的原文片段（唯一）' },
+            replace: { type: 'string', required: true, description: '替换后的变异代码' },
+          },
+        },
+      },
+      paths: { type: 'array', items: { type: 'string' }, description: 'revert 策略下修复涉及的实现文件（不要包含测试文件）' },
       base_commit: { type: 'string', description: '对比基线；缺省用批次 baseCommit' },
       timeout_ms: { type: 'number' },
       shell: { type: 'string' },
@@ -301,6 +315,8 @@ export function apply(ctx, config) {
       const { record } = await core.runMutation(repo, campaign, {
         batch: args.batch,
         testCmd: args.test_cmd,
+        strategy: args.strategy,
+        mutations: args.mutations,
         paths: args.paths,
         baseCommit: args.base_commit,
         timeoutMs: args.timeout_ms ?? probeTimeoutMs,

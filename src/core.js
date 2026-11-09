@@ -561,6 +561,11 @@ function isPositiveEvidence(record) {
   return record.pass === true && (record.expectExit ?? 0) === 0
 }
 
+/** 有效击杀：必须真的 killed，且不能是“纯新增批次的 revert”（那只是缺文件/编译失败）。 */
+function isValidKill(record) {
+  return record?.killed === true && !(record.additiveOnly === true && record.strategy === 'revert')
+}
+
 function campaignGaps(campaign, index) {
   const gaps = []
   const covered = new Set()
@@ -573,7 +578,7 @@ function campaignGaps(campaign, index) {
     const mutations = records.filter((record) => record.kind === 'mutation')
     if (batch.status !== 'merged' && campaign.stage !== 'done') gaps.push(`批次 ${batch.id} 尚未合流（状态 ${batch.status}）`)
     if (!probes.some(isPositiveEvidence)) gaps.push(`批次 ${batch.id} 缺少通过的实证探针`)
-    if (batch.requireMutation && !mutations.some((record) => record.killed)) gaps.push(`批次 ${batch.id} 缺少可击杀的变异检查`)
+    if (batch.requireMutation && !mutations.some(isValidKill)) gaps.push(`批次 ${batch.id} 缺少可击杀的变异检查（纯新增批次请用 logic 变异）`)
   }
   for (const invariant of campaign.invariants) {
     if (!covered.has(invariant.id)) gaps.push(`不变量 ${invariant.id} 无任何通过证据覆盖`)
@@ -616,8 +621,15 @@ export function buildBrief(repo, campaign, batch) {
     '## 4. 实证要求（Anti-Hallucination）',
     '- 每个修复至少一条 `battle_probe` 证据：记录真实退出码、stdout/stderr 哈希与 git HEAD；不得编造。',
     batch.requireMutation
-      ? '- 必须执行 `battle_mutation`：`paths` 只填【实现文件】（不要含测试文件），证明反向移除修复后测试会失败（killing）。'
-      : '- 若本批次为纯文档/配置改动，可说明理由跳过变异检查。',
+      ? [
+        '- 必须执行 `battle_mutation`，按变更形态选策略：',
+        '  - **修改既有实现** → 默认策略（revert）：`paths` 只填【实现文件】（不要含测试文件），证明反向移除修复后测试失败。',
+        '  - **纯新增多个文件**（没有既有实现被修改）→ 用 logic 变异：`strategy:"logic"`, `mutations:[{path, find, replace}]`，',
+        '    在新增实现里做确定性小改写（如 `return a + b` → `return a - b`），测试必须失败。',
+        '    不要用 revert：删除新增文件只会造成“缺文件/依赖缺失”的编译失败，不能证明测试覆盖新逻辑（工具会判 unsuitable）。',
+        '  - 若确实没有可执行测试覆盖（纯文档/配置/脚手架），在 `battle_init` 设 `require_mutation:false`，并在战报写明理由。',
+      ].join('\n')
+      : '- 本批次声明 `require_mutation:false`：请在战报中说明为什么不需要变异检查。',
     '- 探针失败必须如实记录；修复后重新 probe，不要覆盖旧证据。',
     '',
     '## 5. 提交规范',
@@ -839,8 +851,87 @@ async function applyPatch(cwd, patch, reverse) {
 }
 
 /**
- * 变异检查：反向应用修复 diff（等价于注释掉修复），证明测试必然失败，再恢复。
- * `paths` 必须只包含实现文件；若包含测试文件，测试会被一并撤销，结论无效。
+ * 判定批次相对 base 的变更形态。
+ * 纯新增（additive）批次：所有变更都是新增文件，没有修改/删除既有实现。
+ * 这类批次用“反向移除修复”做变异只会制造缺文件/依赖缺失的编译失败，
+ * 不能证明测试覆盖了新逻辑，因此必须改用 logic 变异（在新增实现里做确定性改写）。
+ */
+async function detectChangeShape(cwd, base, paths) {
+  const pathArgs = paths.length ? ['--', ...paths] : []
+  const nameStatus = await runGit(cwd, ['diff', '--name-status', base, ...pathArgs])
+  const tracked = []
+  if (nameStatus.code === 0) {
+    for (const line of nameStatus.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      const [status, ...rest] = line.split('\t')
+      if (status && rest.length) tracked.push({ status: status[0], file: rest.join('\t') })
+    }
+  }
+  const statusAll = await runGit(cwd, ['status', '--porcelain', '--untracked-files=all', ...pathArgs])
+  const untracked = []
+  if (statusAll.code === 0) {
+    for (const line of statusAll.stdout.split(/\r?\n/)) {
+      if (line.startsWith('?? ')) untracked.push(line.slice(3).trim())
+    }
+  }
+  const hasNonAddition = tracked.some(({ status }) => status !== 'A')
+  const total = tracked.length + untracked.length
+  return {
+    additiveOnly: total > 0 && !hasNonAddition,
+    tracked,
+    untracked,
+    total,
+  }
+}
+
+/** 在 worktree 内做确定性逻辑改写（logic 变异），跑完测试后按原字节恢复。 */
+async function runLogicMutation(cwd, testCmd, mutations, options) {
+  const originals = []
+  let mutated
+  try {
+    for (const mutation of mutations) {
+      const relativePath = String(mutation?.path ?? '').trim()
+      if (!relativePath) throw new Error('mutations[].path 不能为空')
+      if (isAbsolute(relativePath) || relativePath.split(/[\\/]/).includes('..')) {
+        throw new Error(`mutations[].path 必须是 worktree 内的相对路径: ${relativePath}`)
+      }
+      const file = resolve(cwd, relativePath)
+      if (!existsSync(file)) throw new Error(`mutations[].path 不存在: ${relativePath}`)
+      const original = readFileSync(file, 'utf8')
+      const find = String(mutation?.find ?? '')
+      const replace = String(mutation?.replace ?? '')
+      if (!find) throw new Error(`mutations[].find 不能为空 (${relativePath})`)
+      const occurrences = original.split(find).length - 1
+      if (occurrences !== 1) {
+        throw new Error(`mutations[].find 在 ${relativePath} 中出现 ${occurrences} 次（必须恰好 1 次，避免歧义）`)
+      }
+      originals.push({ file, original })
+      writeFileSync(file, original.replace(find, replace), 'utf8')
+    }
+    mutated = await runCommand(testCmd, options)
+  } finally {
+    for (const item of originals) {
+      try { writeFileSync(item.file, item.original, 'utf8') } catch { /* 恢复失败由 restoreOk 暴露 */ }
+    }
+  }
+  let restoreOk = true
+  for (const item of originals) {
+    try {
+      if (sha256(readFileSync(item.file, 'utf8')) !== sha256(item.original)) restoreOk = false
+    } catch { restoreOk = false }
+  }
+  return { mutated, restoreOk }
+}
+
+/**
+ * 变异检查（反假阳性）。
+ *
+ * 两种策略：
+ * - `revert`：反向应用修复 diff（适合“修改既有实现”的批次）。
+ * - `logic`：在实现文件里做调用方指定的确定性改写（适合“纯新增多个文件”的批次：
+ *   反向删除新增文件只会让编译/导入失败，证明不了测试覆盖新逻辑）。
+ *
+ * `auto`（默认）会检测变更形态：纯新增批次直接返回 `unsuitable` 并给出 logic 变异指引。
  */
 export async function runMutation(repo, campaign, input) {
   const batch = findBatch(campaign, input.batch)
@@ -849,12 +940,10 @@ export async function runMutation(repo, campaign, input) {
   if (!existsSync(cwd)) throw new Error(`批次 ${batch.id} 的 worktree 不存在，先 battle_dispatch`)
   const base = input.baseCommit ?? batch.baseCommit ?? campaign.baseCommit
   const paths = Array.isArray(input.paths) ? input.paths.filter(Boolean) : []
+  const mutations = Array.isArray(input.mutations) ? input.mutations.filter(Boolean) : []
+  const requestedStrategy = input.strategy === 'revert' || input.strategy === 'logic' ? input.strategy : 'auto'
   const timeoutMs = Number.isFinite(input.timeoutMs) && input.timeoutMs > 0 ? input.timeoutMs : DEFAULT_PROBE_TIMEOUT_MS
-
-  const diffArgs = ['diff', base, '--binary', ...(paths.length ? ['--', ...paths] : [])]
-  const diff = await runGit(cwd, diffArgs)
-  const patch = diff.code === 0 ? diff.stdout : ''
-  const patchSha256 = sha256(patch)
+  const shape = await detectChangeShape(cwd, base, paths)
 
   const record = {
     id: makeId('mut'),
@@ -865,8 +954,17 @@ export async function runMutation(repo, campaign, input) {
     cwd,
     base,
     paths,
-    patchSha256,
-    patchBytes: Buffer.byteLength(patch),
+    strategy: requestedStrategy,
+    additiveOnly: shape.additiveOnly,
+    trackedAdditions: shape.tracked.filter((entry) => entry.status === 'A').map((entry) => entry.file),
+    untrackedAdditions: shape.untracked,
+    mutations: mutations.map((mutation) => ({
+      path: String(mutation?.path ?? ''),
+      findSha256: sha256(String(mutation?.find ?? '')),
+      replaceSha256: sha256(String(mutation?.replace ?? '')),
+    })),
+    patchSha256: null,
+    patchBytes: 0,
     baselineExit: null,
     mutatedExit: null,
     killed: false,
@@ -877,8 +975,21 @@ export async function runMutation(repo, campaign, input) {
     createdAt: nowIso(),
   }
 
-  if (!patch.trim()) {
-    record.reason = '修复 diff 为空：无法做变异检查（可能是 no-op 分支，或实现未改动）'
+  if (mutations.length > 0 && requestedStrategy === 'revert') {
+    record.reason = 'strategy=revert 与 mutations 冲突：逻辑改写请用 strategy=logic'
+    await appendEvidence(repo, campaign, record, null)
+    return { record, text: mutationText(record) }
+  }
+
+  // 纯新增 + 未提供 logic 变异：反向移除没有意义，明确拒绝并给出可执行指引
+  if (shape.additiveOnly && mutations.length === 0 && requestedStrategy !== 'revert') {
+    record.verdict = 'unsuitable'
+    record.reason = [
+      `纯新增批次（${shape.total} 个新增文件，无既有实现被修改）：反向移除修复只会制造“缺文件/依赖缺失”的编译失败，`,
+      '不能证明测试覆盖了新逻辑。请改用 logic 变异：mutations:[{path, find, replace}]，',
+      '在新增实现里做确定性小改写（例如把 `return a + b` 改成 `return a - b`），测试必须失败；',
+      '若该批次确实没有可执行的测试覆盖（纯文档/配置/脚手架），在 battle_init 里设 require_mutation:false 并在战报说明理由。',
+    ].join('')
     await appendEvidence(repo, campaign, record, null)
     return { record, text: mutationText(record) }
   }
@@ -889,6 +1000,51 @@ export async function runMutation(repo, campaign, input) {
   if (baseline.code !== 0) {
     record.reason = `基线测试未通过（exit ${baseline.code}）；先修好再变异`
     record.verdict = 'inconclusive'
+    record.durationMs = Date.now() - started
+    await appendEvidence(repo, campaign, record, baseline)
+    return { record, text: mutationText(record) }
+  }
+
+  if (mutations.length > 0) {
+    record.strategy = 'logic'
+    let result
+    try {
+      result = await runLogicMutation(cwd, testCmd, mutations, { shell: input.shell, timeoutMs, signal: input.signal })
+    } catch (error) {
+      record.reason = `应用 logic 变异失败: ${messageOf(error)}`
+      record.verdict = 'error'
+      record.durationMs = Date.now() - started
+      await appendEvidence(repo, campaign, record, baseline)
+      return { record, text: mutationText(record) }
+    }
+    const mutated = result.mutated
+    record.mutatedExit = mutated.code
+    record.mutatedTimedOut = mutated.timedOut
+    record.mutatedStdoutSha256 = mutated.stdoutSha
+    record.baselineStdoutSha256 = baseline.stdoutSha
+    record.restoreOk = result.restoreOk
+    record.killed = !mutated.timedOut && mutated.code !== 0 && record.restoreOk
+    record.verdict = record.killed ? 'killed' : 'survived'
+    if (!record.restoreOk) record.reason = '变异恢复失败，工作区可能残留改写，请人工检查'
+    else if (mutated.timedOut) record.reason = '变异后测试超时，无法判定击杀'
+    else if (mutated.code === 0) record.reason = '弱测试：逻辑改写后测试仍然通过（未覆盖该分支）'
+    record.durationMs = Date.now() - started
+    await appendEvidence(repo, campaign, record, mutated)
+    return { record, text: mutationText(record) }
+  }
+
+  // revert 策略（既有实现被修改）
+  record.strategy = 'revert'
+  const diffArgs = ['diff', base, '--binary', ...(paths.length ? ['--', ...paths] : [])]
+  const diff = await runGit(cwd, diffArgs)
+  const patch = diff.code === 0 ? diff.stdout : ''
+  record.patchSha256 = sha256(patch)
+  record.patchBytes = Buffer.byteLength(patch)
+  if (!patch.trim()) {
+    record.reason = shape.untracked.length
+      ? `修复 diff 为空：${shape.untracked.length} 个新增文件尚未纳入 git（untracked），先 git add 后再 revert；纯新增批次建议直接用 logic 变异`
+      : '修复 diff 为空：无法做变异检查（可能是 no-op 分支，或实现未改动）'
+    record.verdict = 'error'
     record.durationMs = Date.now() - started
     await appendEvidence(repo, campaign, record, baseline)
     return { record, text: mutationText(record) }
@@ -915,10 +1071,11 @@ export async function runMutation(repo, campaign, input) {
   }
   const restoredDiff = await runGit(cwd, diffArgs)
   const restoredSha = restoredDiff.code === 0 ? sha256(restoredDiff.stdout) : null
-  record.restoreOk = restore.code === 0 && restoredSha === patchSha256
-  record.killed = !mutated.timedOut && mutated.code !== 0 && record.restoreOk
-  record.verdict = record.killed ? 'killed' : 'survived'
-  if (!record.killed && !record.restoreOk) record.reason = '修复恢复失败，工作区可能残留变异，请人工检查'
+  record.restoreOk = restore.code === 0 && restoredSha === record.patchSha256
+  record.killed = !mutated.timedOut && mutated.code !== 0 && record.restoreOk && !record.additiveOnly
+  record.verdict = record.killed ? 'killed' : record.additiveOnly ? 'ablation-only' : 'survived'
+  if (record.additiveOnly) record.reason = '纯新增批次的 revert 只证明缺文件/依赖缺失，不能作为击杀证据；请改用 logic 变异'
+  else if (!record.killed && !record.restoreOk) record.reason = '修复恢复失败，工作区可能残留变异，请人工检查'
   else if (!record.killed && mutated.code === 0) record.reason = '弱测试：移除修复后测试仍然通过（无法击穿 no-op）'
   else if (!record.killed && mutated.timedOut) record.reason = '变异后测试超时，无法判定击杀'
   record.durationMs = Date.now() - started
@@ -928,17 +1085,29 @@ export async function runMutation(repo, campaign, input) {
 
 /** 渲染变异检查证据。 */
 export function mutationText(record) {
+  const strategyLabel = record.strategy === 'logic'
+    ? `logic（${record.mutations?.length ?? 0} 处确定性改写）`
+    : record.strategy === 'revert'
+      ? 'revert（反向移除修复 diff）'
+      : '(未执行)'
   const lines = [
     `变异检查 ${record.id} · 批次 ${record.batch} → ${record.verdict}`,
+    `- 策略: ${strategyLabel}${record.additiveOnly ? ' · 纯新增批次' : ''}`,
     `- 测试命令: \`${record.cmd}\``,
-    `- 修复 diff: ${shortSha(record.patchSha256)} (${record.patchBytes} bytes)${record.paths.length ? ` · 范围 ${record.paths.join(', ')}` : ''}`,
     `- 基线退出码: ${record.baselineExit ?? '-'} · 变异后退出码: ${record.mutatedExit ?? '-'}`,
     `- 击杀: ${record.killed ? 'YES' : 'NO'} · 恢复: ${record.restoreOk === null ? '-' : record.restoreOk ? 'OK' : 'FAILED'}`,
   ]
+  if (record.strategy === 'revert') {
+    lines.push(`- 修复 diff: ${shortSha(record.patchSha256)} (${record.patchBytes} bytes)${record.paths?.length ? ` · 范围 ${record.paths.join(', ')}` : ''}`)
+  }
+  for (const mutation of record.mutations ?? []) {
+    lines.push(`- 改写: ${mutation.path} · find ${shortSha(mutation.findSha256)} → replace ${shortSha(mutation.replaceSha256)}`)
+  }
   if (record.reason) lines.push(`- 结论: ${record.reason}`)
   lines.push(`- 日志: ${record.logPath ?? '-'}`)
   return lines.join('\n')
 }
+
 
 // ───────────────────────────────────────────────────────────────
 // 合流列车
@@ -1066,7 +1235,7 @@ export async function reportCampaign(repo, campaign, options = {}) {
       probes: probes.length,
       probesPass: probes.filter(isPositiveEvidence).length,
       mutations: mutations.length,
-      mutationsKilled: mutations.filter((record) => record.killed).length,
+      mutationsKilled: mutations.filter(isValidKill).length,
       mergeOk: merges.some((record) => record.pass),
       mutationWeak: mutations.filter((record) => record.verdict === 'survived').length,
     })
@@ -1163,8 +1332,19 @@ export async function auditCampaign(repo, campaign) {
     if (batch.status !== 'merged') blocking('NOT_MERGED', `批次 ${batch.id} 未合流（状态 ${batch.status}）`, batch.id)
     if (!merges.some((record) => record.pass)) blocking('NO_MERGE_EVIDENCE', `批次 ${batch.id} 缺少成功的合流证据`, batch.id)
     if (!probes.some(isPositiveEvidence)) blocking('NO_PASSING_PROBE', `批次 ${batch.id} 没有任何通过的实证探针`, batch.id)
-    if (batch.requireMutation && !mutations.some((record) => record.killed)) {
-      blocking('MUTATION_SURVIVED', `批次 ${batch.id} 的修复无法被变异检查击穿（弱测试 / no-op 风险）`, batch.id)
+    if (batch.requireMutation) {
+      if (!mutations.some(isValidKill)) {
+        const unsuitable = mutations.find((record) => record.verdict === 'unsuitable')
+        const ablation = mutations.find((record) => record.additiveOnly === true && record.strategy === 'revert')
+        const hint = unsuitable
+          ? '纯新增批次需要用 logic 变异（mutations:[{path,find,replace}]）；revert 只会制造缺文件/编译失败'
+          : ablation
+            ? '纯新增批次的 revert 变异只证明依赖缺失，不能作为击杀证据；请用 logic 变异'
+            : '修复无法被变异检查击穿（弱测试 / no-op 风险）'
+        blocking('MUTATION_SURVIVED', `批次 ${batch.id} 的${hint}`, batch.id)
+      }
+    } else {
+      warning('MUTATION_EXEMPT', `批次 ${batch.id} 声明 require_mutation=false（免变异），请确认理由已写入战报`, batch.id)
     }
     if (mutations.some((record) => record.restoreOk === false)) {
       blocking('RESTORE_FAILED', `批次 ${batch.id} 的变异检查恢复失败，工作区可能残留变异`, batch.id)
