@@ -1,7 +1,7 @@
 # dsh-battle-tiers — 三层异构指挥体系
 
 把「人类 → 主指挥官（盲态）→ 副指挥官（Tech Lead）→ 子代理（Worktree 隔离）」这套调度，
-做成了 **DSH 插件 + 三个可运行时注册的 Agent 预设 + 11 个 `battle_*` 工具**。
+做成了 **DSH 插件 + 三个可运行时注册的 Agent 预设 + 12 个 `battle_*` 工具**。
 
 它不只是提示词分层：**信息防火墙是物理的**（主指挥官预设不挂文件/命令工具），
 **反幻觉是机械的**（探针退出码 + 输出哈希 + 变异检查 + 零信任审计），
@@ -119,7 +119,7 @@ dev_inject_plugin D:/Projects/dsh-battle-tiers
 
 注入/装配完成后：
 
-- Host 工具：`battle_init` … `battle_seal`、`battle_tiers_info`（11 个）
+- Host 工具：`battle_init` … `battle_seal`、`battle_invalidate`、`battle_tiers_info`（12 个）
 - 运行时注册三个预设（模式选择器 / 设置 → Agent 预设 可见）
 - 卸载：`dev_uninject_plugin dsh-battle-tiers`
 
@@ -171,14 +171,15 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
 
 | 工具 | 作用 | 关键参数 | 返回 |
 |---|---|---|---|
-| `battle_init` | 建立战役、写 `.battle/campaign.json` | `goal`, `invariants[]`, `batches[]`, `base_branch?`, `repo?` | 压缩状态 + 下一步 |
+| `battle_init` | 建立战役、写 `.battle/campaign.json` | `goal`, `invariants[]`, `batches[]`（每批可带 `shell` / `env` / `command_prefix`）, `base_branch?`, `repo?` | 压缩状态 + 下一步 |
 | `battle_status` | 读战役状态/缺口 | `repo?` | markdown 摘要 |
 | `battle_brief` | 生成战术指令包 | `batch`, `repo?` | BRIEF 全文 + 路径 |
 | `battle_dispatch` | 建 worktree + 分支 + BRIEF，可选拉起子代理 | `batch`/`batches[]`, `spawn=true`, `base?` | 分支/worktree/childId |
-| `battle_probe` | 运行探针、记账 | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `timeout_ms?`, `shell?` | 退出码/哈希/日志路径 |
-| `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（logic）, `paths[]`（revert，仅实现文件）, `base_commit?` | killed / 基线→变异退出码 / 恢复校验 |
+| `battle_probe` | 运行探针、记账 | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `timeout_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（harness-error / stale / dirty）/ 日志路径 |
+| `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（logic）, `combine?`, `paths[]`（revert，仅实现文件）, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 恢复校验 |
 | `battle_merge` | 梯队合流 + 逐批验收 | `batches[]?` | 每批 merge commit / 失败点 |
 | `battle_report` | 生成 `docs(status)` 战报 | `repo?`, `write?` | 压缩战报 markdown |
+| `battle_invalidate` | 作废不可信证据（保留记录，排除计数） | `evidence_id`, `reason`, `superseded_by?` | 作废后的记录摘要 |
 | `battle_audit` | 零信任机械审计 | `repo?` | PASS/REJECT + 阻断项 |
 | `battle_seal` | 审计通过后提交战报 + 清 worktree | `cleanup?` | commit / 清理清单 |
 | `battle_tiers_info` | 预设健康诊断 + 战役概览 | `repo?` | 预设 healthy/broken |
@@ -204,6 +205,25 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
 | `EVIDENCE_TAMPERED` | blocking | 证据日志 sha256 与台账不符（篡改） |
 | `OUT_OF_SCOPE` | warning | 改动文件超出批次 `scope` |
 | `TIMEOUT_EVIDENCE` | warning | 存在超时探针，需人工复核 |
+| `HARNESS_ERROR_EVIDENCE` | warning | 有 harness-error 证据（环境/命令未真正执行），已自动排除出 PASS/击杀 |
+| `INVALIDATED_EVIDENCE` | warning | 有已作废证据（保留可追溯，不计入计数） |
+
+### 证据质量（fail-closed）
+
+工具层先区分“被测对象失败”与“工具/环境根本没跑起来”，再谈通过/击杀：
+
+- **harness-error**：退出码 126/127、`command not found` / `is not recognized`、
+  `No such file or directory`、只有 shell 版本横幅/提示符（banner-only，即使 exit 0）→
+  记 `harnessError=true`，**永不 PASS、永不击杀**；记录实际 argv[0]、shell 与 cwd 便于排查。
+- **缓存命中**：同一批次、同一基础命令、stdout sha256 与上一条通过的探针完全相同，
+  且是构建/测试工具、耗时明显下降（≤75% 或从 ≥1.5s 掉到 ≤1s）→ 记 `staleSuspected`，
+  **不计 PASS**；确认真的重跑后才用 `fresh:true` 显式覆盖。
+- **dirty 快照**：每条探针记录 `dirty` 与 `statusTail`，避免“在脏工作区取证”却看不出来。
+- **编码告警**：输出含 UTF-8 替换符 / C1 控制字符 → `encodingWarning`（提示 GBK/CP936 乱码）。
+- **作废而非删除**：发现历史证据不可信时用 `battle_invalidate(evidence_id, reason)`，
+  原始记录与日志保留可追溯，但从 PASS/击杀/缺口/审计计数中排除。
+- **批次执行环境**：批次可声明 `shell` / `env` / `command_prefix`，探针、验收、变异自动套用；
+  台账同时记录 `baseCmd`（原始命令）与 `cmd`（生效命令），审计不做易错的字符串拼接匹配。
 
 变异检查按变更形态分两种策略（`strategy: auto` 自动判定）：
 
@@ -212,7 +232,9 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
    只有「基线通过 + 变异失败 + 恢复一致」才记 `killed`。
 2. **logic（纯新增多个文件）**：在新增实现里做调用方指定的确定性改写
    （`mutations:[{path, find, replace}]`，`find` 必须恰好出现 1 次，如 `return a + b` → `return a - b`）→
-   跑测试必须失败 → 按原字节恢复并校验。
+   跑测试必须失败 → 按原字节恢复并校验。多个 `mutations` 默认逐 trial 独立执行：
+   共用一条 baseline，每个改写单独应用/跑测试/恢复并各自判定击杀，**全部 trial 被击杀才算 killed**；
+   要合并成一次跑用 `combine:true`。每个 trial 记录 `mutatedExit` 与变红失败行（`failureLines`）。
 
 **为什么纯新增不能 revert**：删除新增文件只会让导入/编译失败（尤其“缺任意一个都编译不过”的批次），
 这只证明了文件存在性，不能证明测试覆盖了新逻辑——属于假阳性。因此：
@@ -232,7 +254,7 @@ dsh-battle-tiers/
 ├── src/
 │   ├── core.js       # 纯 Node 核心引擎（状态机 / git / 证据 / 审计 / 结案）
 │   ├── prompts.js    # 三个角色预设 + 人格提示词
-│   └── index.js      # DSH 插件入口：11 个 battle_* 工具 + 运行时注册预设
+│   └── index.js      # DSH 插件入口：12 个 battle_* 工具 + 运行时注册预设
 ├── lib/              # 构建产物（注入时读取）
 ├── scripts/build.sh  # node --check + 拷贝 + 依赖 junction
 ├── test/e2e.mjs      # 核心引擎端到端自测（临时 git 仓库）
@@ -255,6 +277,9 @@ dsh-battle-tiers/
   - 预设健康：`battle_tiers_info` → `battle-commander / battle-lead / battle-worker` 全部 healthy。
 - **纯新增变异策略**：`node test/mutation-additive.mjs` → **ALL PASS**（auto 判 `unsuitable`、
   logic 变异击杀并按原字节恢复、显式 revert 记 `ablation-only`、审计阻断项提示改用 logic）。
+- **证据质量**：`node test/evidence-quality.mjs` → **ALL PASS**（127/not recognized/banner-only 判
+  harness-error、缓存命中不计 PASS、fresh 覆盖、作废保留记录、批次 shell/env/prefix 自动套用、
+  logic 变异逐 trial 部分击杀不算 killed、harness-error 基线不计击杀）。
 - 故障回归：`node test/regression.mjs` → **ALL PASS**，覆盖两类真实故障：
   - 外部实现写入的 `campaign.json`（stage=sealed、批次无 `worktree` 字段）不再触发 `paths[1] TypeError`；
   - `.battle` 被 WSL 进程锁定（`wslhost.exe`）时，新的 v2 布局仍可创建战役；旧版本会递归删除 `.battle` 而 EPERM。
@@ -268,7 +293,8 @@ dsh-battle-tiers/
   不要把不可信提示词交给它。
 - **revert 的 `paths` 必须只含实现文件**：若包含测试文件，反向应用会连测试一起移除，结论失真；
   纯新增多文件批次请用 `strategy:"logic"` + `mutations`（`find` 必须在该文件中恰好出现一次）。
-- **探针默认 shell**：Windows 上默认走系统 shell（cmd）；需要 bash 语义时显式传 `shell: "bash"`。
+- **探针默认 shell**：Windows 上默认走系统 shell（cmd）；需要 bash 语义时在 `battle_init` 的批次里
+  设 `shell: "bash"`，或单次 `battle_probe(shell:"bash")`。批次也可设 `command_prefix`（如 `chcp 65001>nul &&`）与 `env`。
 - **合流失败不自动回滚**：冲突会 `merge --abort`；合流后验收失败会保留 merge commit 并停止，
   由副指挥官显式处理（避免自动 reset 破坏工作区）。
 - **审计只核对台账与证据文件**，不判断业务正确性；不变量是否写对，仍取决于主指挥官的架构判断。

@@ -99,6 +99,13 @@ function killTree(child) {
  * @param {string[]} args
  * @param {{cwd?: string, shell?: boolean, input?: string, timeoutMs?: number, signal?: AbortSignal, env?: Record<string,string>}} options
  */
+function runnerInfo(file, args, shellMode) {
+  const effectiveFile = shellMode
+    ? (process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh')
+    : file
+  return { file: effectiveFile, args: args.slice(0, 8), viaShell: shellMode === true }
+}
+
 function spawnCapture(file, args, options = {}) {
   const { cwd = process.cwd(), timeoutMs = 120_000, signal, input, env } = options
   return new Promise((resolvePromise) => {
@@ -117,6 +124,7 @@ function spawnCapture(file, args, options = {}) {
         code: -1, stdout: '', stderr: messageOf(error), stdoutSha: sha256(''), stderrSha: sha256(''),
         stdoutBytes: 0, stderrBytes: 0, timedOut: false, aborted: false, durationMs: 0,
         spawnError: messageOf(error),
+        runner: runnerInfo(file, args, options.shell === true),
       })
       return
     }
@@ -171,6 +179,7 @@ function spawnCapture(file, args, options = {}) {
         timedOut,
         aborted,
         durationMs: Date.now() - started,
+        runner: runnerInfo(file, args, options.shell === true),
         ...(spawnError ? { spawnError } : {}),
       })
     }
@@ -199,6 +208,82 @@ export async function runCommand(command, options = {}) {
     return spawnCapture(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', command], { ...options, shell: false })
   }
   return spawnCapture(command, [], { ...options, shell: true })
+}
+
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g
+
+/** 仅捕获到 shell 版本横幅/提示符的 stdout（命令没真正执行）。 */
+function looksLikeBannerOnly(stdout) {
+  const text = String(stdout ?? '').replace(ANSI_ESCAPE_RE, '').trim()
+  if (!text || text.length > 1500) return false
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  if (lines.length === 0) return false
+  const bannerPatterns = [
+    /^Microsoft Windows \[Version [\d.]+\]$/i,
+    /^\(c\) Microsoft Corporation.*$/i,
+    /^Copyright \(C\) Microsoft Corporation.*$/i,
+    /^[A-Za-z]:\\[^>]*>$/,
+    /^[A-Za-z]:\\[^>]*>.*$/,
+    /^PS [A-Za-z]:\\[^>]*>.*$/,
+    /^>+$/,
+  ]
+  return lines.every((line) => bannerPatterns.some((pattern) => pattern.test(line)))
+}
+
+/**
+ * 区分“被测对象失败”与“工具/环境根本没跑起来”。
+ * harness-error 永不进入 PASS / 击杀计数（fail-closed）。
+ */
+export function detectHarnessError(run) {
+  if (run.spawnError) return { harnessError: true, reason: `进程启动失败: ${run.spawnError}` }
+  if (run.timedOut) return { harnessError: false, reason: null }
+  if (run.code === 126 || run.code === 127) {
+    return { harnessError: true, reason: `退出码 ${run.code}：命令不存在或不可执行` }
+  }
+  const combined = `${run.stdout ?? ''}\n${run.stderr ?? ''}`
+  const patterns = [
+    [/is not recognized as an internal or external command/i, '命令无法识别（Windows cmd）'],
+    [/^.*(?:bash|sh|zsh): (?:line \d+: )?[^:\n]+: (?:command )?not found/im, 'shell 找不到命令'],
+    [/^.*(?:bash|sh|zsh): (?:line \d+: )?[^:\n]+: No such file or directory/im, 'shell 找不到可执行文件'],
+    [/The system cannot find the (?:file|path) specified/i, '系统找不到文件/路径'],
+    [/cannot find the path specified/i, '系统找不到路径'],
+  ]
+  for (const [pattern, label] of patterns) {
+    if (pattern.test(combined)) return { harnessError: true, reason: label }
+  }
+  if (looksLikeBannerOnly(run.stdout)) {
+    return { harnessError: true, reason: '命令未真正执行：stdout 只有 shell 版本横幅/提示符' }
+  }
+  return { harnessError: false, reason: null }
+}
+
+/** 输出里出现 UTF-8 替换符或 C1 控制字符：多半是 GBK/CP936 等非 UTF-8 输出。 */
+function detectEncodingWarning(run) {
+  const text = `${run.stdout ?? ''}${run.stderr ?? ''}`
+  return text.includes('\uFFFD') || /[\x80-\x9f]/.test(text)
+}
+
+/** 构建/测试工具命令：用于“缓存命中”启发式判定。 */
+function looksLikeBuildCommand(command) {
+  return /(gradlew?|gradlew\.bat|mvn|maven|msbuild|dotnet\s+(build|test)|npm\s+(test|run)|pnpm|yarn|jest|vitest|pytest|tox|cargo\s+(test|build|check)|go\s+test|make|cmake|bazel|ninja|tsc|webpack|vite)/i.test(String(command ?? ''))
+}
+
+/** 从失败输出里提取“变红的用例/错误行”，供台账直接展示（不解析完整日志）。 */
+function extractFailureLines(stdout, stderr, limit = 8) {
+  const lines = `${stdout ?? ''}\n${stderr ?? ''}`
+    .replace(ANSI_ESCAPE_RE, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  const pattern = /(FAILED|FAIL |✕|×|AssertionError|Assertion failed|expected:|Error:|error:|Exception|not ok|Tests? failed|test failed)/i
+  const selected = []
+  for (const line of lines) {
+    if (!pattern.test(line)) continue
+    if (selected.includes(line)) continue
+    selected.push(line.slice(0, 240))
+    if (selected.length >= limit) break
+  }
+  return selected
 }
 
 /** 直接执行 git（不经 shell，参数数组安全）。 */
@@ -330,6 +415,11 @@ function normalizeCampaign(campaign, repo) {
     worktree: typeof batch?.worktree === 'string' && batch.worktree.trim()
       ? batch.worktree
       : join(STATE_DIR, 'worktrees', sanitizeId(batch?.id)),
+    shell: typeof batch?.shell === 'string' ? batch.shell : '',
+    env: batch?.env && typeof batch.env === 'object' && !Array.isArray(batch.env) ? batch.env : {},
+    commandPrefix: typeof batch?.commandPrefix === 'string'
+      ? batch.commandPrefix
+      : typeof batch?.command_prefix === 'string' ? batch.command_prefix : '',
     baseCommit: batch?.baseCommit ?? campaign.baseCommit,
     dispatchedAt: batch?.dispatchedAt ?? null,
     mergedAt: batch?.mergedAt ?? null,
@@ -491,6 +581,11 @@ export async function initCampaign(repo, input) {
       status: 'planned',
       branch,
       worktree: join(STATE_DIR, 'worktrees', shortId, slug),
+      shell: typeof item.shell === 'string' ? item.shell : '',
+      env: item.env && typeof item.env === 'object' && !Array.isArray(item.env) ? item.env : {},
+      commandPrefix: typeof item.command_prefix === 'string'
+        ? item.command_prefix
+        : typeof item.commandPrefix === 'string' ? item.commandPrefix : '',
       baseCommit,
       dispatchedAt: null,
       mergedAt: null,
@@ -541,15 +636,17 @@ export function campaignSummary(repo, campaign) {
     '| --- | --- | --- | --- | --- | --- | --- | --- |',
   ]
   for (const batch of campaign.batches) {
-    const records = index.filter((record) => record.batch === batch.id)
+    const records = index.filter((record) => record.batch === batch.id && record.invalidated !== true)
     const probes = records.filter((record) => record.kind === 'probe' || record.kind === 'acceptance')
     const mutations = records.filter((record) => record.kind === 'mutation')
     const pass = probes.filter(isPositiveEvidence).length
-    const killed = mutations.filter((record) => record.killed).length
+    const killed = mutations.filter(isValidKill).length
     lines.push(
       `| ${batch.id} | ${batch.coupling} | ${batch.status} | ${batch.branch} | ${batch.acceptance.length} | ${pass}/${probes.length} | ${killed}/${mutations.length} | ${batch.spawnChildId ? shortSha(batch.spawnChildId) : '-'} |`,
     )
   }
+  const invalidated = index.filter((record) => record.invalidated === true).length
+  if (invalidated) lines.push('', `- 已作废证据: ${invalidated} 条（不参与通过/击杀计数）`)
   const gaps = campaignGaps(campaign, index)
   lines.push('', `## 缺口 (${gaps.length})`)
   lines.push(...(gaps.length ? gaps.map((gap) => `- ${gap}`) : ['- 无']))
@@ -558,12 +655,17 @@ export function campaignSummary(repo, campaign) {
 
 /** 只有“期望成功且确实成功”的探针才算正证据；expect_exit 非 0 的探针只用于记录失败现场。 */
 function isPositiveEvidence(record) {
-  return record.pass === true && (record.expectExit ?? 0) === 0
+  if (record.pass !== true || (record.expectExit ?? 0) !== 0) return false
+  if (record.invalidated === true || record.harnessError === true) return false
+  if (record.staleSuspected === true && record.fresh !== true) return false
+  return true
 }
 
 /** 有效击杀：必须真的 killed，且不能是“纯新增批次的 revert”（那只是缺文件/编译失败）。 */
 function isValidKill(record) {
-  return record?.killed === true && !(record.additiveOnly === true && record.strategy === 'revert')
+  if (record?.killed !== true) return false
+  if (record.invalidated === true || record.harnessError === true) return false
+  return !(record.additiveOnly === true && record.strategy === 'revert')
 }
 
 function campaignGaps(campaign, index) {
@@ -620,17 +722,31 @@ export function buildBrief(repo, campaign, batch) {
     '',
     '## 4. 实证要求（Anti-Hallucination）',
     '- 每个修复至少一条 `battle_probe` 证据：记录真实退出码、stdout/stderr 哈希与 git HEAD；不得编造。',
+    '- 证据必须真实新鲜（fail-closed）：harness-error（exit 126/127、命令找不到、只有 shell 横幅）不计 PASS/击杀；',
+    '  同一命令 stdout 哈希与上一条完全相同且耗时骤降时判为疑似缓存命中，不计 PASS——确认真的重跑了才加 `fresh:true`。',
+    '- 每条 probe/mutation 建议给 `note`（为什么跑、期望什么），审计与战报会显示，便于复现。',
+    '- 发现旧证据不可信（127 假击杀、banner 假 PASS、缓存空转）用 `battle_invalidate` 作废并写 reason，不要删除台账。',
     batch.requireMutation
       ? [
         '- 必须执行 `battle_mutation`，按变更形态选策略：',
         '  - **修改既有实现** → 默认策略（revert）：`paths` 只填【实现文件】（不要含测试文件），证明反向移除修复后测试失败。',
         '  - **纯新增多个文件**（没有既有实现被修改）→ 用 logic 变异：`strategy:"logic"`, `mutations:[{path, find, replace}]`，',
         '    在新增实现里做确定性小改写（如 `return a + b` → `return a - b`），测试必须失败。',
+        '    `mutations` 默认每个改写独立 trial（共用一条 baseline），全部 trial 都被击穿才算 killed；要合并成一次跑用 `combine:true`。',
         '    不要用 revert：删除新增文件只会造成“缺文件/依赖缺失”的编译失败，不能证明测试覆盖新逻辑（工具会判 unsuitable）。',
         '  - 若确实没有可执行测试覆盖（纯文档/配置/脚手架），在 `battle_init` 设 `require_mutation:false`，并在战报写明理由。',
       ].join('\n')
       : '- 本批次声明 `require_mutation:false`：请在战报中说明为什么不需要变异检查。',
     '- 探针失败必须如实记录；修复后重新 probe，不要覆盖旧证据。',
+    ...(batch.shell || batch.commandPrefix || Object.keys(batch.env ?? {}).length
+      ? [
+        '- 执行环境（工具会自动套用，不要自己改）：',
+        ...(batch.shell ? [`  - shell: \`${batch.shell}\``] : []),
+        ...(batch.commandPrefix ? [`  - command_prefix: \`${batch.commandPrefix}\``] : []),
+        ...(Object.keys(batch.env ?? {}).length ? [`  - env keys: ${Object.keys(batch.env).join(', ')}`] : []),
+      ].join('\n')
+      : ''),
+    '- 若工具报 harness-error，先修环境/命令（shell、env、command_prefix），再重新取证；不要把环境失败当击杀或 PASS。',
     '',
     '## 5. 提交规范',
     '- 原子化 Conventional Commits：`fix(<scope>): ...` / `test(<scope>): ...` / `docs(status): ...`。',
@@ -713,6 +829,30 @@ export function readEvidence(repo, campaign) {
   return readJson(evidenceFile(repo, campaign), [])
 }
 
+/**
+ * 作废一条证据：保留原始记录与日志（审计可追溯），但排除出 PASS/击杀计数。
+ * 用于 127 假击杀、banner-only 假 PASS、缓存命中空转等“记录本身不可信”的场景。
+ */
+export async function invalidateEvidence(repo, campaign, evidenceId, reason, supersededBy = null) {
+  const id = assertNonEmpty(evidenceId, 'evidence_id')
+  const why = assertNonEmpty(reason, 'reason')
+  const file = evidenceFile(repo, campaign)
+  let updated = null
+  await withLock(file, async () => {
+    const index = readJson(file, [])
+    const record = index.find((item) => item.id === id)
+    if (!record) throw new Error(`证据不存在: ${id}`)
+    if (record.invalidated === true) throw new Error(`证据已作废: ${id}`)
+    record.invalidated = true
+    record.invalidatedReason = why
+    record.invalidatedAt = nowIso()
+    if (supersededBy) record.supersededBy = String(supersededBy)
+    updated = record
+    writeJsonAtomic(file, index)
+  })
+  return updated
+}
+
 function logTextFor(record, run) {
   return [
     `# evidence ${record.id}`,
@@ -775,7 +915,7 @@ function verifyEvidenceIntegrity(repo, campaign) {
 
 /**
  * 运行一次实证探针并把结果记入台账。
- * @param {{cmd: string, cwd?: string, batch?: string, label?: string, invariants?: string[], expectExit?: number, timeoutMs?: number, shell?: string, signal?: AbortSignal}} input
+ * @param {{cmd: string, cwd?: string, batch?: string, label?: string, invariants?: string[], expectExit?: number, timeoutMs?: number, shell?: string, env?: Record<string,string>, prefix?: string, fresh?: boolean, note?: string, signal?: AbortSignal}} input
  */
 export async function runProbe(repo, campaign, input) {
   const batch = input.batch ? findBatch(campaign, input.batch) : null
@@ -785,27 +925,68 @@ export async function runProbe(repo, campaign, input) {
       ? worktreePath(repo, batch)
       : repo
   if (!existsSync(cwd)) throw new Error(`探针工作目录不存在: ${cwd}`)
-  const cmd = assertNonEmpty(input.cmd, 'cmd')
+  const baseCmd = assertNonEmpty(input.cmd, 'cmd')
+  const prefix = typeof input.prefix === 'string' ? input.prefix : (batch?.commandPrefix ?? '')
+  const cmd = prefix && !baseCmd.startsWith(prefix) ? `${prefix} ${baseCmd}` : baseCmd
   const expectExit = Number.isInteger(input.expectExit) ? input.expectExit : 0
   const timeoutMs = Number.isFinite(input.timeoutMs) && input.timeoutMs > 0 ? input.timeoutMs : DEFAULT_PROBE_TIMEOUT_MS
+  const shell = typeof input.shell === 'string' ? input.shell : (batch?.shell ?? '')
+  const env = { ...(batch?.env ?? {}), ...(input.env ?? {}) }
+  const note = typeof input.note === 'string' && input.note.trim() ? input.note.trim() : null
+  const fresh = input.fresh === true
 
   const headResult = await runGit(cwd, ['rev-parse', '--short', 'HEAD'])
   const branchResult = await runGit(cwd, ['symbolic-ref', '--short', 'HEAD'])
   const diffResult = await runGit(cwd, ['diff', 'HEAD', '--binary'])
   const statusResult = await runGit(cwd, ['status', '--porcelain'])
-  const run = await runCommand(cmd, { cwd, shell: input.shell, timeoutMs, signal: input.signal })
-  const pass = run.code === expectExit && !run.timedOut && !run.aborted
+  const run = await runCommand(cmd, { cwd, shell, timeoutMs, signal: input.signal, env })
+  const harness = detectHarnessError(run)
+  const encodingWarning = detectEncodingWarning(run)
+  const dirty = statusResult.code === 0 && statusResult.stdout.trim().length > 0
+
+  // 缓存命中启发式：同 batch/同命令、stdout 哈希完全相同，且构建/测试工具耗时明显下降。
+  let duplicateOf = null
+  let staleSuspected = false
+  if (!fresh) {
+    const prior = [...readEvidence(repo, campaign)].reverse().find((record) => record.kind === 'probe'
+      && record.batch === (input.batch ?? null)
+      && (record.baseCmd ?? record.cmd) === baseCmd
+      && record.pass
+      && !record.invalidated
+      && !record.harnessError)
+    if (prior && prior.stdoutSha256 === run.stdoutSha) {
+      duplicateOf = prior.id
+      const durationDrop = prior.durationMs > 0 && run.durationMs <= prior.durationMs * 0.75
+      const fastAfterSlow = prior.durationMs >= 1500 && run.durationMs <= 1000
+      if (looksLikeBuildCommand(baseCmd) && (durationDrop || fastAfterSlow)) staleSuspected = true
+    }
+  }
+
+  const pass = run.code === expectExit && !run.timedOut && !run.aborted && !harness.harnessError && !staleSuspected
   const record = {
     id: makeId('ev'),
     kind: 'probe',
     batch: input.batch ?? null,
     label: input.label ?? null,
     invariants: Array.isArray(input.invariants) ? input.invariants : [],
+    baseCmd,
     cmd,
     cwd,
+    shell,
+    envKeys: Object.keys(env),
+    runner: run.runner,
     expectExit,
     exitCode: run.code,
     pass,
+    harnessError: harness.harnessError,
+    harnessErrorReason: harness.reason,
+    encodingWarning,
+    dirty,
+    statusTail: tailText(statusResult.stdout, 400),
+    duplicateOf,
+    staleSuspected,
+    fresh,
+    note,
     timedOut: run.timedOut,
     aborted: run.aborted,
     durationMs: run.durationMs,
@@ -830,16 +1011,26 @@ export function probeText(record) {
   const lines = [
     `证据 ${record.id} · ${record.label ?? '探针'} · 批次 ${record.batch ?? '-'}`,
     `- 命令: \`${record.cmd}\``,
+  ]
+  if (record.baseCmd && record.baseCmd !== record.cmd) lines.push(`- 基础命令: \`${record.baseCmd}\`（套用 batch command_prefix）`)
+  lines.push(
+    `- cwd: ${record.cwd} · shell: ${record.shell || '(系统默认)'} · 工作区: ${record.dirty ? 'dirty' : 'clean'}`,
     `- 退出码: ${record.exitCode}（期望 ${record.expectExit}）→ ${record.pass ? 'PASS' : 'FAIL'}${record.timedOut ? ' · 超时' : ''} · ${(record.durationMs / 1000).toFixed(1)}s`,
     `- stdout ${shortSha(record.stdoutSha256)} · stderr ${shortSha(record.stderrSha256)} · HEAD ${record.gitHead ?? '-'}`,
-  ]
-  if (!record.pass) {
-    lines.push(`- stdout 尾部: ${record.stdoutTail || '(空)'}`)
-    lines.push(`- stderr 尾部: ${record.stderrTail || '(空)'}`)
+  )
+  if (record.harnessError) lines.push(`- ⚠ harness-error：${record.harnessErrorReason}；该记录不计入 PASS/击杀`)
+  if (record.staleSuspected) lines.push(`- ⚠ 疑似缓存命中：stdout 与 ${record.duplicateOf} 完全相同且耗时明显下降；请用 fresh:true 或给命令加 --rerun-tasks 后重跑`)
+  else if (record.duplicateOf) lines.push(`- 备注: stdout 与 ${record.duplicateOf} 相同（同命令重放）`)
+  if (record.encodingWarning) lines.push('- ⚠ 输出含非 UTF-8 字节（可能 GBK/CP936）；建议 `chcp 65001` 或重定向到文件后转码')
+  if (record.note) lines.push(`- 备注: ${record.note}`)
+  if (!record.pass || record.harnessError) {
+    lines.push(`- stdout 尾部（${record.stdoutBytes ?? 0} bytes）: ${(record.stdoutTail ?? '').trim() || '(空)'}`)
+    lines.push(`- stderr 尾部（${record.stderrBytes ?? 0} bytes）: ${(record.stderrTail ?? '').trim() || '(空)'}`)
   }
   lines.push(`- 日志: ${record.logPath}`)
   return lines.join('\n')
 }
+
 
 // ───────────────────────────────────────────────────────────────
 // 变异检查（反假阳性）
@@ -884,10 +1075,19 @@ async function detectChangeShape(cwd, base, paths) {
   }
 }
 
-/** 在 worktree 内做确定性逻辑改写（logic 变异），跑完测试后按原字节恢复。 */
-async function runLogicMutation(cwd, testCmd, mutations, options) {
+/** 应用一组确定性改写，返回 undo()：按原字节恢复并校验哈希。 */
+async function applyMutations(cwd, mutations) {
   const originals = []
-  let mutated
+  const undo = () => {
+    let ok = true
+    for (const item of originals) {
+      try { writeFileSync(item.file, item.original, 'utf8') } catch { ok = false }
+    }
+    for (const item of originals) {
+      try { if (sha256(readFileSync(item.file, 'utf8')) !== sha256(item.original)) ok = false } catch { ok = false }
+    }
+    return ok
+  }
   try {
     for (const mutation of mutations) {
       const relativePath = String(mutation?.path ?? '').trim()
@@ -908,19 +1108,33 @@ async function runLogicMutation(cwd, testCmd, mutations, options) {
       originals.push({ file, original })
       writeFileSync(file, original.replace(find, replace), 'utf8')
     }
-    mutated = await runCommand(testCmd, options)
-  } finally {
-    for (const item of originals) {
-      try { writeFileSync(item.file, item.original, 'utf8') } catch { /* 恢复失败由 restoreOk 暴露 */ }
-    }
+  } catch (error) {
+    undo()
+    throw error
   }
-  let restoreOk = true
-  for (const item of originals) {
-    try {
-      if (sha256(readFileSync(item.file, 'utf8')) !== sha256(item.original)) restoreOk = false
-    } catch { restoreOk = false }
+  return { undo, applied: originals.map((item) => item.file) }
+}
+
+function joinTrialLogs(baseline, trials) {
+  const sections = [`===== baseline (exit ${baseline.code}) =====`, baseline.stdout, baseline.stderr]
+  trials.forEach((trial, index) => {
+    sections.push(
+      `===== trial ${index + 1} ${trial.paths.join(', ')} (exit ${trial.mutatedExit}) =====`,
+      tailText(trial.stdoutRaw, 4000),
+      tailText(trial.stderrRaw, 4000),
+    )
+  })
+  const stdout = sections.join('\n')
+  return {
+    ...baseline,
+    code: trials.length ? trials[trials.length - 1].mutatedExit : baseline.code,
+    stdout,
+    stderr: '',
+    stdoutSha: sha256(stdout),
+    stderrSha: sha256(''),
+    stdoutBytes: Buffer.byteLength(stdout),
+    stderrBytes: 0,
   }
-  return { mutated, restoreOk }
 }
 
 /**
@@ -928,14 +1142,21 @@ async function runLogicMutation(cwd, testCmd, mutations, options) {
  *
  * 两种策略：
  * - `revert`：反向应用修复 diff（适合“修改既有实现”的批次）。
- * - `logic`：在实现文件里做调用方指定的确定性改写（适合“纯新增多个文件”的批次：
- *   反向删除新增文件只会让编译/导入失败，证明不了测试覆盖新逻辑）。
+ * - `logic`：在实现文件里做调用方指定的确定性改写（适合“纯新增多个文件”的批次）。
+ *   `mutations` 默认逐个独立 trial（共用一条 baseline，每个 trial 各自判击杀）；
+ *   `combine:true` 则把所有改写合并成一次 trial。
  *
  * `auto`（默认）会检测变更形态：纯新增批次直接返回 `unsuitable` 并给出 logic 变异指引。
+ * 环境失败（exit 126/127、命令找不到、banner-only）记 `harness-error`，永不判击杀。
  */
 export async function runMutation(repo, campaign, input) {
   const batch = findBatch(campaign, input.batch)
-  const testCmd = assertNonEmpty(input.testCmd, 'test_cmd')
+  const baseTestCmd = assertNonEmpty(input.testCmd, 'test_cmd')
+  const prefix = typeof input.prefix === 'string' ? input.prefix : (batch?.commandPrefix ?? '')
+  const testCmd = prefix && !baseTestCmd.startsWith(prefix) ? `${prefix} ${baseTestCmd}` : baseTestCmd
+  const shell = typeof input.shell === 'string' ? input.shell : (batch?.shell ?? '')
+  const env = { ...(batch?.env ?? {}), ...(input.env ?? {}) }
+  const note = typeof input.note === 'string' && input.note.trim() ? input.note.trim() : null
   const cwd = worktreePath(repo, batch)
   if (!existsSync(cwd)) throw new Error(`批次 ${batch.id} 的 worktree 不存在，先 battle_dispatch`)
   const base = input.baseCommit ?? batch.baseCommit ?? campaign.baseCommit
@@ -943,18 +1164,28 @@ export async function runMutation(repo, campaign, input) {
   const mutations = Array.isArray(input.mutations) ? input.mutations.filter(Boolean) : []
   const requestedStrategy = input.strategy === 'revert' || input.strategy === 'logic' ? input.strategy : 'auto'
   const timeoutMs = Number.isFinite(input.timeoutMs) && input.timeoutMs > 0 ? input.timeoutMs : DEFAULT_PROBE_TIMEOUT_MS
+  const combine = input.combine === true
   const shape = await detectChangeShape(cwd, base, paths)
+  const statusResult = await runGit(cwd, ['status', '--porcelain'])
 
   const record = {
     id: makeId('mut'),
     kind: 'mutation',
     batch: batch.id,
     invariants: [],
+    baseTestCmd,
+    testCmd,
     cmd: testCmd,
+    shell,
+    envKeys: Object.keys(env),
+    note,
+    dirty: statusResult.code === 0 && statusResult.stdout.trim().length > 0,
+    statusTail: tailText(statusResult.stdout, 400),
     cwd,
     base,
     paths,
     strategy: requestedStrategy,
+    combine,
     additiveOnly: shape.additiveOnly,
     trackedAdditions: shape.tracked.filter((entry) => entry.status === 'A').map((entry) => entry.file),
     untrackedAdditions: shape.untracked,
@@ -963,12 +1194,17 @@ export async function runMutation(repo, campaign, input) {
       findSha256: sha256(String(mutation?.find ?? '')),
       replaceSha256: sha256(String(mutation?.replace ?? '')),
     })),
+    trials: [],
+    trialCount: 0,
+    killedCount: 0,
     patchSha256: null,
     patchBytes: 0,
     baselineExit: null,
     mutatedExit: null,
     killed: false,
     restoreOk: null,
+    harnessError: false,
+    harnessErrorReason: null,
     verdict: 'error',
     reason: null,
     durationMs: 0,
@@ -995,8 +1231,19 @@ export async function runMutation(repo, campaign, input) {
   }
 
   const started = Date.now()
-  const baseline = await runCommand(testCmd, { cwd, shell: input.shell, timeoutMs, signal: input.signal })
+  const baseline = await runCommand(testCmd, { cwd, shell, timeoutMs, signal: input.signal, env })
   record.baselineExit = baseline.code
+  record.runner = baseline.runner
+  const baselineHarness = detectHarnessError(baseline)
+  if (baselineHarness.harnessError) {
+    record.harnessError = true
+    record.harnessErrorReason = baselineHarness.reason
+    record.verdict = 'harness-error'
+    record.reason = `基线命令未真正执行（harness-error：${baselineHarness.reason}），不计击杀/结论`
+    record.durationMs = Date.now() - started
+    await appendEvidence(repo, campaign, record, baseline)
+    return { record, text: mutationText(record) }
+  }
   if (baseline.code !== 0) {
     record.reason = `基线测试未通过（exit ${baseline.code}）；先修好再变异`
     record.verdict = 'inconclusive'
@@ -1007,29 +1254,73 @@ export async function runMutation(repo, campaign, input) {
 
   if (mutations.length > 0) {
     record.strategy = 'logic'
-    let result
-    try {
-      result = await runLogicMutation(cwd, testCmd, mutations, { shell: input.shell, timeoutMs, signal: input.signal })
-    } catch (error) {
-      record.reason = `应用 logic 变异失败: ${messageOf(error)}`
-      record.verdict = 'error'
-      record.durationMs = Date.now() - started
-      await appendEvidence(repo, campaign, record, baseline)
-      return { record, text: mutationText(record) }
+    const groups = combine ? [mutations] : mutations.map((mutation) => [mutation])
+    let restoreOk = true
+    let lastMutated = baseline
+    let applyFailed = false
+    for (const group of groups) {
+      let applied
+      try {
+        applied = await applyMutations(cwd, group)
+      } catch (error) {
+        record.reason = `应用 logic 变异失败: ${messageOf(error)}`
+        record.verdict = 'error'
+        applyFailed = true
+        break
+      }
+      let mutated
+      try {
+        mutated = await runCommand(testCmd, { cwd, shell, timeoutMs, signal: input.signal, env })
+      } finally {
+        if (!applied.undo()) restoreOk = false
+      }
+      const harness = detectHarnessError(mutated)
+      const killed = !mutated.timedOut && mutated.code !== 0 && !harness.harnessError
+      if (harness.harnessError) {
+        record.harnessError = true
+        record.harnessErrorReason = harness.reason
+      }
+      record.trials.push({
+        paths: group.map((mutation) => String(mutation?.path ?? '')),
+        mutatedExit: mutated.code,
+        killed,
+        harnessError: harness.harnessError,
+        harnessErrorReason: harness.reason,
+        failureLines: mutated.code === 0 ? [] : extractFailureLines(mutated.stdout, mutated.stderr),
+        durationMs: mutated.durationMs,
+        mutatedStdoutSha256: mutated.stdoutSha,
+        baselineStdoutSha256: baseline.stdoutSha,
+        stdoutRaw: mutated.stdout,
+        stderrRaw: mutated.stderr,
+      })
+      lastMutated = mutated
     }
-    const mutated = result.mutated
-    record.mutatedExit = mutated.code
-    record.mutatedTimedOut = mutated.timedOut
-    record.mutatedStdoutSha256 = mutated.stdoutSha
-    record.baselineStdoutSha256 = baseline.stdoutSha
-    record.restoreOk = result.restoreOk
-    record.killed = !mutated.timedOut && mutated.code !== 0 && record.restoreOk
-    record.verdict = record.killed ? 'killed' : 'survived'
-    if (!record.restoreOk) record.reason = '变异恢复失败，工作区可能残留改写，请人工检查'
-    else if (mutated.timedOut) record.reason = '变异后测试超时，无法判定击杀'
-    else if (mutated.code === 0) record.reason = '弱测试：逻辑改写后测试仍然通过（未覆盖该分支）'
+    record.trialCount = record.trials.length
+    record.killedCount = record.trials.filter((trial) => trial.killed).length
+    record.restoreOk = restoreOk
+    record.killed = record.trialCount > 0
+      && record.killedCount === record.trialCount
+      && restoreOk
+      && !record.harnessError
+    record.verdict = applyFailed
+      ? 'error'
+      : record.killed
+        ? 'killed'
+        : record.harnessError ? 'harness-error' : 'survived'
+    if (record.verdict === 'survived') {
+      record.reason = `弱测试：${record.trialCount - record.killedCount}/${record.trialCount} 处逻辑改写后测试仍然通过`
+    } else if (record.harnessError) {
+      record.reason = `变异运行出现 harness-error（${record.harnessErrorReason}），不计击杀`
+    }
+    if (!restoreOk) record.reason = '变异恢复失败，工作区可能残留改写，请人工检查'
     record.durationMs = Date.now() - started
-    await appendEvidence(repo, campaign, record, mutated)
+    record.mutatedExit = record.trials.length ? record.trials[record.trials.length - 1].mutatedExit : null
+    const logicLog = joinTrialLogs(baseline, record.trials)
+    for (const trial of record.trials) {
+      delete trial.stdoutRaw
+      delete trial.stderrRaw
+    }
+    await appendEvidence(repo, campaign, record, logicLog)
     return { record, text: mutationText(record) }
   }
 
@@ -1061,53 +1352,87 @@ export async function runMutation(repo, campaign, input) {
   let mutated
   let restore
   try {
-    mutated = await runCommand(testCmd, { cwd, shell: input.shell, timeoutMs, signal: input.signal })
-    record.mutatedExit = mutated.code
-    record.mutatedTimedOut = mutated.timedOut
-    record.mutatedStdoutSha256 = mutated.stdoutSha
-    record.baselineStdoutSha256 = baseline.stdoutSha
+    mutated = await runCommand(testCmd, { cwd, shell, timeoutMs, signal: input.signal, env })
   } finally {
     restore = await applyPatch(cwd, patch, false)
   }
+  const mutatedHarness = detectHarnessError(mutated)
   const restoredDiff = await runGit(cwd, diffArgs)
   const restoredSha = restoredDiff.code === 0 ? sha256(restoredDiff.stdout) : null
   record.restoreOk = restore.code === 0 && restoredSha === record.patchSha256
-  record.killed = !mutated.timedOut && mutated.code !== 0 && record.restoreOk && !record.additiveOnly
-  record.verdict = record.killed ? 'killed' : record.additiveOnly ? 'ablation-only' : 'survived'
+  record.mutatedExit = mutated.code
+  record.mutatedTimedOut = mutated.timedOut
+  record.harnessError = mutatedHarness.harnessError
+  record.harnessErrorReason = mutatedHarness.reason
+  record.trials = [{
+    paths,
+    mutatedExit: mutated.code,
+    killed: !mutated.timedOut && mutated.code !== 0 && !mutatedHarness.harnessError,
+    harnessError: mutatedHarness.harnessError,
+    harnessErrorReason: mutatedHarness.reason,
+    failureLines: mutated.code === 0 ? [] : extractFailureLines(mutated.stdout, mutated.stderr),
+    durationMs: mutated.durationMs,
+    mutatedStdoutSha256: mutated.stdoutSha,
+    baselineStdoutSha256: baseline.stdoutSha,
+    stdoutRaw: mutated.stdout,
+    stderrRaw: mutated.stderr,
+  }]
+  record.trialCount = 1
+  record.killedCount = record.trials[0].killed ? 1 : 0
+  record.killed = record.trials[0].killed && record.restoreOk && !record.additiveOnly
+  record.verdict = record.killed
+    ? 'killed'
+    : record.harnessError
+      ? 'harness-error'
+      : record.additiveOnly ? 'ablation-only' : 'survived'
   if (record.additiveOnly) record.reason = '纯新增批次的 revert 只证明缺文件/依赖缺失，不能作为击杀证据；请改用 logic 变异'
-  else if (!record.killed && !record.restoreOk) record.reason = '修复恢复失败，工作区可能残留变异，请人工检查'
+  else if (record.harnessError) record.reason = `变异运行出现 harness-error（${record.harnessErrorReason}），不计击杀`
+  else if (!record.restoreOk) record.reason = '修复恢复失败，工作区可能残留变异，请人工检查'
   else if (!record.killed && mutated.code === 0) record.reason = '弱测试：移除修复后测试仍然通过（无法击穿 no-op）'
   else if (!record.killed && mutated.timedOut) record.reason = '变异后测试超时，无法判定击杀'
   record.durationMs = Date.now() - started
-  await appendEvidence(repo, campaign, record, mutated)
+  const revertLog = joinTrialLogs(baseline, record.trials)
+  for (const trial of record.trials) {
+    delete trial.stdoutRaw
+    delete trial.stderrRaw
+  }
+  await appendEvidence(repo, campaign, record, revertLog)
   return { record, text: mutationText(record) }
 }
 
 /** 渲染变异检查证据。 */
 export function mutationText(record) {
   const strategyLabel = record.strategy === 'logic'
-    ? `logic（${record.mutations?.length ?? 0} 处确定性改写）`
+    ? `logic（${record.mutations?.length ?? 0} 处改写 / ${record.trialCount ?? 0} 个 trial${record.combine ? ' · combine' : ''}）`
     : record.strategy === 'revert'
       ? 'revert（反向移除修复 diff）'
       : '(未执行)'
   const lines = [
     `变异检查 ${record.id} · 批次 ${record.batch} → ${record.verdict}`,
     `- 策略: ${strategyLabel}${record.additiveOnly ? ' · 纯新增批次' : ''}`,
-    `- 测试命令: \`${record.cmd}\``,
-    `- 基线退出码: ${record.baselineExit ?? '-'} · 变异后退出码: ${record.mutatedExit ?? '-'}`,
-    `- 击杀: ${record.killed ? 'YES' : 'NO'} · 恢复: ${record.restoreOk === null ? '-' : record.restoreOk ? 'OK' : 'FAILED'}`,
+    `- 测试命令: \`${record.testCmd ?? record.cmd}\``,
   ]
+  if (record.baseTestCmd && record.baseTestCmd !== (record.testCmd ?? record.cmd)) {
+    lines.push(`- 基础命令: \`${record.baseTestCmd}\`（套用 batch command_prefix）`)
+  }
+  lines.push(
+    `- cwd: ${record.cwd} · shell: ${record.shell || '(系统默认)'} · 工作区: ${record.dirty ? 'dirty' : 'clean'}`,
+    `- 基线退出码: ${record.baselineExit ?? '-'} · 击杀: ${record.killed ? `YES (${record.killedCount}/${record.trialCount})` : `NO (${record.killedCount ?? 0}/${record.trialCount ?? 0})`} · 恢复: ${record.restoreOk === null ? '-' : record.restoreOk ? 'OK' : 'FAILED'}`,
+  )
   if (record.strategy === 'revert') {
     lines.push(`- 修复 diff: ${shortSha(record.patchSha256)} (${record.patchBytes} bytes)${record.paths?.length ? ` · 范围 ${record.paths.join(', ')}` : ''}`)
   }
-  for (const mutation of record.mutations ?? []) {
-    lines.push(`- 改写: ${mutation.path} · find ${shortSha(mutation.findSha256)} → replace ${shortSha(mutation.replaceSha256)}`)
-  }
+  ;(record.trials ?? []).forEach((trial, index) => {
+    const state = trial.killed ? 'KILLED' : trial.harnessError ? 'harness-error' : 'survived'
+    lines.push(`- trial ${index + 1}: ${trial.paths.join(', ') || '(revert)'} → ${state}（exit ${trial.mutatedExit}）`)
+    for (const failure of (trial.failureLines ?? []).slice(0, 3)) lines.push(`  · 变红: ${failure}`)
+  })
+  if (record.harnessError) lines.push(`- ⚠ harness-error：${record.harnessErrorReason}；该记录不计入击杀`)
+  if (record.note) lines.push(`- 备注: ${record.note}`)
   if (record.reason) lines.push(`- 结论: ${record.reason}`)
   lines.push(`- 日志: ${record.logPath ?? '-'}`)
   return lines.join('\n')
 }
-
 
 // ───────────────────────────────────────────────────────────────
 // 合流列车
@@ -1222,9 +1547,10 @@ export async function reportCampaign(repo, campaign, options = {}) {
   }
   for (const batch of campaign.batches) {
     const records = evidenceRowsFor(index, batch.id)
-    const probes = records.filter((record) => record.kind === 'probe' || record.kind === 'acceptance')
-    const mutations = records.filter((record) => record.kind === 'mutation')
-    const merges = records.filter((record) => record.kind === 'merge')
+    const active = records.filter((record) => record.invalidated !== true)
+    const probes = active.filter((record) => record.kind === 'probe' || record.kind === 'acceptance')
+    const mutations = active.filter((record) => record.kind === 'mutation')
+    const merges = active.filter((record) => record.kind === 'merge')
     batchStats.push({
       id: batch.id,
       title: batch.title,
@@ -1238,13 +1564,15 @@ export async function reportCampaign(repo, campaign, options = {}) {
       mutationsKilled: mutations.filter(isValidKill).length,
       mergeOk: merges.some((record) => record.pass),
       mutationWeak: mutations.filter((record) => record.verdict === 'survived').length,
+      invalidated: records.length - active.length,
+      harnessErrors: active.filter((record) => record.harnessError === true).length,
     })
   }
   const gaps = campaignGaps(campaign, index)
   const lines = [
     `# 战报 · 战役 ${campaign.id}`,
     '',
-    `> 生成时间 ${generatedAt} · 阶段 ${campaign.stage} · 基线 ${campaign.baseBranch}@${shortSha(campaign.baseCommit)}`,
+    `> 生成时间 ${generatedAt} · 阶段 ${campaign.stage} · 基线 ${campaign.baseBranch}@${shortSha(campaign.baseCommit)} · 证据 ${index.length} 条（已作废 ${index.filter((record) => record.invalidated === true).length}）`,
     '',
     '## 1. 目标',
     campaign.goal,
@@ -1263,16 +1591,22 @@ export async function reportCampaign(repo, campaign, options = {}) {
   }
   lines.push('', '## 4. 实证台账（压缩）')
   for (const record of index) {
+    const invalidatedTag = record.invalidated === true ? ` · **已作废**（${record.invalidatedReason ?? '未注明'}）` : ''
+    const harnessTag = record.harnessError === true ? ' · **harness-error 不计分**' : ''
     if (record.kind === 'probe' || record.kind === 'acceptance') {
-      lines.push(`- [${record.id}] probe 批次 ${record.batch ?? '-'} · exit ${record.exitCode} · ${record.pass ? 'PASS' : 'FAIL'} · stdout ${shortSha(record.stdoutSha256)}`)
+      lines.push(`- [${record.id}] probe 批次 ${record.batch ?? '-'} · exit ${record.exitCode} · ${record.pass ? 'PASS' : 'FAIL'} · stdout ${shortSha(record.stdoutSha256)}${invalidatedTag}${harnessTag}`)
     } else if (record.kind === 'mutation') {
-      lines.push(`- [${record.id}] mutation 批次 ${record.batch ?? '-'} · ${record.verdict} · 基线 ${record.baselineExit ?? '-'} → 变异 ${record.mutatedExit ?? '-'}`)
+      lines.push(`- [${record.id}] mutation 批次 ${record.batch ?? '-'} · ${record.verdict} · 基线 ${record.baselineExit ?? '-'} → 变异 ${record.mutatedExit ?? '-'}${invalidatedTag}${harnessTag}`)
     } else if (record.kind === 'merge') {
-      lines.push(`- [${record.id}] merge 批次 ${record.batch ?? '-'} · ${record.pass ? 'OK' : 'CONFLICT'} · ${record.commit ?? ''}`)
+      lines.push(`- [${record.id}] merge 批次 ${record.batch ?? '-'} · ${record.pass ? 'OK' : 'CONFLICT'} · ${record.commit ?? ''}${invalidatedTag}`)
     }
   }
   lines.push('', `## 5. 缺口与风险 (${gaps.length})`)
   lines.push(...(gaps.length ? gaps.map((gap) => `- ${gap}`) : ['- 无']))
+  const harnessRecords = index.filter((record) => record.harnessError === true && record.invalidated !== true)
+  if (harnessRecords.length) {
+    lines.push(`- ${harnessRecords.length} 条 harness-error 证据（环境/命令未真正执行，不计入通过/击杀）: ${harnessRecords.map((record) => record.id).slice(0, 8).join(', ')}`)
+  }
   lines.push('', '## 6. 下一步')
   if (gaps.length) lines.push('- 逐条补齐缺口；对弱测试补变异检查；重新 battle_report 后交给主指挥官审计。')
   else lines.push('- 可执行 battle_audit 复核；通过后 battle_seal 结案。')
@@ -1324,7 +1658,8 @@ export async function auditCampaign(repo, campaign) {
   if (index.length === 0) blocking('NO_EVIDENCE', '台账为空：没有任何实证证据，拒绝验收')
 
   for (const batch of campaign.batches) {
-    const records = evidenceRowsFor(index, batch.id)
+    const allRecords = evidenceRowsFor(index, batch.id)
+    const records = allRecords.filter((record) => record.invalidated !== true)
     const probes = records.filter((record) => record.kind === 'probe' || record.kind === 'acceptance')
     const mutations = records.filter((record) => record.kind === 'mutation')
     const merges = records.filter((record) => record.kind === 'merge')
@@ -1359,6 +1694,14 @@ export async function auditCampaign(repo, campaign) {
       if (outOfScope.length) warning('OUT_OF_SCOPE', `批次 ${batch.id} 有 ${outOfScope.length} 个越界文件: ${outOfScope.slice(0, 5).join(', ')}`, batch.id)
     }
     if (records.some((record) => record.timedOut)) warning('TIMEOUT_EVIDENCE', `批次 ${batch.id} 存在超时探针，证据需人工复核`, batch.id)
+    const harnessRecords = records.filter((record) => record.harnessError === true)
+    if (harnessRecords.length) {
+      warning('HARNESS_ERROR_EVIDENCE', `批次 ${batch.id} 有 ${harnessRecords.length} 条 harness-error 证据（环境/命令未真正执行，不计分）: ${harnessRecords.map((record) => record.id).join(', ')}`, batch.id)
+    }
+    const invalidated = allRecords.length - records.length
+    if (invalidated > 0) {
+      warning('INVALIDATED_EVIDENCE', `批次 ${batch.id} 有 ${invalidated} 条已作废证据（保留可追溯，不计入通过/击杀）`, batch.id)
+    }
   }
 
   const covered = new Set()
@@ -1380,6 +1723,8 @@ export async function auditCampaign(repo, campaign) {
     verdict,
     createdAt: nowIso(),
     evidenceCount: integrity.total,
+    invalidated: index.filter((record) => record.invalidated === true).length,
+    harnessErrors: index.filter((record) => record.harnessError === true && record.invalidated !== true).length,
     findings,
     blocking: findings.filter((finding) => finding.level === 'blocking').length,
     warnings: findings.filter((finding) => finding.level === 'warning').length,
@@ -1388,7 +1733,7 @@ export async function auditCampaign(repo, campaign) {
   const lines = [
     `# 零信任审计 · ${campaign.id} · ${verdict}`,
     '',
-    `阻断 ${audit.blocking} 条 · 警告 ${audit.warnings} 条 · 证据 ${audit.evidenceCount} 条 · 完整性 ${integrity.broken.length ? '异常' : 'OK'}`,
+    `阻断 ${audit.blocking} 条 · 警告 ${audit.warnings} 条 · 证据 ${audit.evidenceCount} 条（已作废 ${audit.invalidated}）· 完整性 ${integrity.broken.length ? '异常' : 'OK'}`,
     '',
   ]
   const blockingFindings = findings.filter((finding) => finding.level === 'blocking')

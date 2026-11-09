@@ -1,7 +1,7 @@
 /**
  * dsh-battle-tiers 插件入口。
  *
- * 提供 10 个 battle_* 工具（战役 → 批次 → worktree → 证据 → 合流 → 战报 → 审计 → 结案），
+ * 提供 12 个 battle_* 工具（战役 → 批次 → worktree → 证据 → 作废 → 合流 → 战报 → 审计 → 结案），
  * 并在宿主上运行时注册三层角色预设（battle-commander / battle-lead / battle-worker）。
  *
  * 设计约束：
@@ -117,6 +117,13 @@ export function apply(ctx, config) {
             acceptance: { type: 'array', required: true, items: { type: 'string' }, description: '验收命令，至少一条' },
             invariants: { type: 'array', items: { type: 'string' }, description: '本批次必须锁定的不变量 id' },
             require_mutation: { type: 'boolean', description: '是否要求变异检查，默认 true' },
+            shell: { type: 'string', description: '本批次探针/验收/变异的 shell：bash | sh | pwsh | cmd；缺省用系统 shell' },
+            env: {
+              type: 'object',
+              additionalProperties: true,
+              description: '本批次额外环境变量（如 MSYS2_ARG_CONV_EXCL、PATH）；会合并进探针/验收/变异进程',
+            },
+            command_prefix: { type: 'string', description: '命令前缀（如 chcp 65001>nul && 或 gradlew.bat 需要的环境设置），探针自动套用' },
           },
         },
       },
@@ -130,7 +137,11 @@ export function apply(ctx, config) {
       const campaign = await core.initCampaign(repo, {
         goal: args.goal,
         invariants: args.invariants,
-        batches: (args.batches ?? []).map((batch) => ({ ...batch, requireMutation: batch.require_mutation })),
+        batches: (args.batches ?? []).map((batch) => ({
+          ...batch,
+          requireMutation: batch.require_mutation,
+          commandPrefix: batch.command_prefix,
+        })),
         baseBranch: args.base_branch,
         force: args.force === true,
       })
@@ -159,7 +170,7 @@ export function apply(ctx, config) {
   // ── 3. 战术指令包 ────────────────────────────────────────────
   register({
     name: 'battle_brief',
-    description: '【副指挥官】为批次生成战术指令包（边界/不变量/验收/证据要求/提交规范），写入 .battle/briefs/<id>.md 并返回全文，供派发时附给子代理。',
+    description: '【副指挥官】为批次生成战术指令包（边界/不变量/验收/证据要求/提交规范），写入 .battle/campaigns/<campaign-id>/briefs/<batch-id>.md（路径随战役隔离，返回值里有绝对/相对路径）并返回全文，供派发时附给子代理。',
     parameters: {
       batch: { type: 'string', required: true, description: '批次 id' },
       repo: { type: 'string' },
@@ -259,7 +270,10 @@ export function apply(ctx, config) {
       invariants: { type: 'array', items: { type: 'string' }, description: '本证据覆盖的不变量 id' },
       expect_exit: { type: 'number', description: '期望退出码，默认 0' },
       timeout_ms: { type: 'number', description: '超时毫秒，默认 600000' },
-      shell: { type: 'string', description: 'bash | sh | pwsh | cmd；缺省用系统 shell' },
+      shell: { type: 'string', description: 'bash | sh | pwsh | cmd；缺省用批次 shell，再缺省用系统 shell' },
+      env: { type: 'object', additionalProperties: true, description: '额外环境变量（覆盖批次 env）' },
+      fresh: { type: 'boolean', description: '声明本次是新执行（禁用缓存命中启发式）；用于明确知道结果确实来自本次运行' },
+      note: { type: 'string', description: '证据备注（写进台账与日志，便于审计复现）' },
       repo: { type: 'string' },
     },
     output: textOutput,
@@ -274,7 +288,10 @@ export function apply(ctx, config) {
         invariants: args.invariants,
         expectExit: args.expect_exit,
         timeoutMs: args.timeout_ms ?? probeTimeoutMs,
-        shell: args.shell ?? shell,
+        shell: args.shell ?? (shell || undefined),
+        env: args.env,
+        fresh: args.fresh === true,
+        note: args.note,
         signal: exec.signal,
       })
       return core.probeText(record)
@@ -304,8 +321,11 @@ export function apply(ctx, config) {
       },
       paths: { type: 'array', items: { type: 'string' }, description: 'revert 策略下修复涉及的实现文件（不要包含测试文件）' },
       base_commit: { type: 'string', description: '对比基线；缺省用批次 baseCommit' },
+      combine: { type: 'boolean', description: 'logic 变异的多个改写是否合并成一次 trial（默认 false：每个改写独立 trial，全部击杀才算击杀）' },
       timeout_ms: { type: 'number' },
-      shell: { type: 'string' },
+      shell: { type: 'string', description: '缺省用批次 shell，再缺省用系统 shell' },
+      env: { type: 'object', additionalProperties: true, description: '额外环境变量（覆盖批次 env）' },
+      note: { type: 'string', description: '变异检查备注（写进台账与日志）' },
       repo: { type: 'string' },
     },
     output: textOutput,
@@ -319,8 +339,11 @@ export function apply(ctx, config) {
         mutations: args.mutations,
         paths: args.paths,
         baseCommit: args.base_commit,
+        combine: args.combine === true,
         timeoutMs: args.timeout_ms ?? probeTimeoutMs,
-        shell: args.shell ?? shell,
+        shell: args.shell ?? (shell || undefined),
+        env: args.env,
+        note: args.note,
         signal: exec.signal,
       })
       return core.mutationText(record)
@@ -373,7 +396,7 @@ export function apply(ctx, config) {
   // ── 9. 零信任审计 ────────────────────────────────────────────
   register({
     name: 'battle_audit',
-    description: '【主指挥官】零信任机械审计（不读源码）：检查不变量覆盖、验收探针、变异击杀、合流证据、no-op 空分支、越界改动与证据日志哈希完整性，输出 PASS/REJECT 与阻断项。',
+    description: '【主指挥官】零信任机械审计（不读源码）：检查不变量覆盖、验收探针、变异击杀、合流证据、no-op 空分支、越界改动与证据日志哈希完整性；已作废证据与 harness-error 证据自动排除出 PASS/击杀，输出 PASS/REJECT 与阻断项。',
     parameters: { repo: { type: 'string' } },
     output: textOutput,
     async execute(args, exec) {
@@ -382,6 +405,31 @@ export function apply(ctx, config) {
       const audit = await core.auditCampaign(repo, campaign)
       logger('info', `audit ${campaign.id}: ${audit.verdict}`)
       return audit.markdown
+    },
+  })
+
+  // ── 9.5 证据作废 ─────────────────────────────────────────────
+  register({
+    name: 'battle_invalidate',
+    description: '【主指挥官】作废一条不可信证据：保留原始记录与日志（可追溯），但从 PASS/击杀/缺口计数中排除。用于 127 假击杀、banner-only 假 PASS、缓存命中空转等场景；必须给 reason。',
+    parameters: {
+      evidence_id: { type: 'string', required: true, description: '证据 id（如 ev-xxxx / mut-xxxx）' },
+      reason: { type: 'string', required: true, description: '作废理由（写进台账，审计会显示）' },
+      superseded_by: { type: 'string', description: '替代该证据的新证据 id（可选）' },
+      repo: { type: 'string' },
+    },
+    output: textOutput,
+    async execute(args, exec) {
+      const repo = await resolveRepo(args, exec)
+      const campaign = load(repo)
+      const record = await core.invalidateEvidence(repo, campaign, args.evidence_id, args.reason, args.superseded_by)
+      logger('info', `invalidate ${campaign.id} ${record.id}`)
+      return [
+        `证据已作废: ${record.id}（${record.kind} · 批次 ${record.batch ?? '-'}）`,
+        `- 理由: ${record.invalidatedReason}`,
+        record.supersededBy ? `- 替代证据: ${record.supersededBy}` : null,
+        '- 原始记录与日志保留；该证据不再计入 PASS/击杀/缺口。',
+      ].filter(Boolean).join('\n')
     },
   })
 
@@ -432,7 +480,7 @@ export function apply(ctx, config) {
       }
       const missing = wanted.filter((id) => !ours.some((preset) => preset.id === id))
       if (missing.length) lines.push(`- 缺失: ${missing.join(', ')}`)
-      lines.push('', '工具: battle_init / battle_status / battle_brief / battle_dispatch / battle_probe / battle_mutation / battle_merge / battle_report / battle_audit / battle_seal')
+      lines.push('', '工具: battle_init / battle_status / battle_brief / battle_dispatch / battle_probe / battle_mutation / battle_invalidate / battle_merge / battle_report / battle_audit / battle_seal')
       if (args.repo) {
         try {
           const repo = await resolveRepo(args, exec)
