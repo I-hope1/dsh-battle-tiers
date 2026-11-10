@@ -79,7 +79,7 @@ const dispatched = await core.dispatchBatches(repo, campaign, ['A'])
 assert.equal(dispatched[0].ok, true, JSON.stringify(dispatched))
 const worktree = dispatched[0].worktree
 assert.ok(existsSync(join(worktree, 'src/calc.js')))
-assert.equal(git(worktree, 'branch', '--show-current').trim(), 'agent/batch-a')
+assert.match(git(worktree, 'branch', '--show-current').trim(), /^agent\/batch-a(-[0-9a-z-]+)?$/)
 // 从隔离 worktree 内也必须能定位到持有 .battle/ 的主仓库（子代理默认 cwd 就是 worktree）
 assert.equal(await core.findCampaignRepo(worktree), repo)
 console.log('✓ battle_dispatch', worktree)

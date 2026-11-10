@@ -183,6 +183,28 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
 > 变异检查」；副指挥官被要求「压缩信息、显式暴露缺口、不掩盖弱测试」；子代理被要求
 > 「只改边界内文件、先读 BRIEF、证据真实执行、不粘贴大段日志」。
 
+### 同仓库多战役并行
+
+一个仓库可以同时推进多个 battle（例如两条独立特性线）：
+
+1. 第一个 `battle_init` 建战役；需要再开一个时用 `battle_init(force: true)`——
+   旧战役不会丢，仍完整保存在 `.battle/campaigns/<campaign-id>/`。
+2. 之后所有战役工具的 `campaign` 参数都接受**完整 id / 去掉 `battle-` 前缀 / 短 id**
+   （例如 `battle-20261110151708-200c` / `20261110151708-200c`）；缺省=当前指针。
+3. 每个战役独立拥有：worktree（`.battle/worktrees/<campaign-short>/<batch>`）、
+   分支（`agent/batch-<batch>-<campaign-short>`）、证据台账、war report、审计与结案提交。
+4. `battle_status` 会列出“其他战役”，方便确认当前操作的是哪一个。
+5. 并行限制：不同战役互不干扰；但**同一个战役**的状态读写没有跨进程锁——同一战役内的
+   并发写仍按“最后写入者胜”，需要串行操作同一批次时由 lead 自己保证顺序。
+
+```text
+battle_init(force=true)             # 战役二
+battle_dispatch(campaign="20261110151708-200c", batch="A")
+battle_probe(campaign="20261110151719-745f", batch="B", ...)
+battle_merge(campaign="20261110151708-200c", batches=["A"])
+battle_audit(campaign="20261110151719-745f")
+```
+
 ---
 
 ## 4. 工具参考
@@ -206,6 +228,10 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
 模型或中间层把嵌套参数二次 JSON 编码时（例如 `mutations: "[{...}]"`），工具会自动解析；
 解析失败仍 fail-closed 并指出字段名（`mutations 必须是数组；收到字符串但无法解析为 JSON`），
 不会出现不可操作的 `invalid arguments: must be an array` 死循环。
+
+所有战役工具（`battle_status` / `brief` / `dispatch` / `probe` / `mutation` / `invalidate` /
+`merge` / `report` / `audit` / `seal` / `tiers_info`）都接受 `campaign?`：完整 id、去掉
+`battle-` 前缀或短 id 均可；缺省读当前指针。同仓库多战役并行时必须带 `campaign`。
 
 所有工具都做了 **worktree 感知**：执行者在 `.battle/worktrees/<batch>` 内调用时，
 会自动通过 `git-common-dir` 回溯到持有 `.battle/` 的主仓库；批次 id 大小写不敏感。
@@ -308,6 +334,8 @@ dsh-battle-tiers/
   三种入口击杀并恢复；存活补丁判 weak test；非法补丁与越界路径 fail-closed 且工作区不变；replace+patch 混合 trial）。
 - **宽容参数解析**：`node test/lenient-params.mjs` → **ALL PASS**（数组/对象参数接受 JSON 字符串，
   `mutations` / `batches` / `invariants` / `env` 均可解析；非法字符串与错误类型 fail-closed）。
+- **同仓库多战役并行**：`node test/multi-campaign.mjs` → **ALL PASS**（两战役独立分支/worktree/证据，
+  按 campaign 寻址互不劫持 current，各自 merge/report/audit/seal 均 PASS）。
 - **证据质量**：`node test/evidence-quality.mjs` → **ALL PASS**（127/not recognized/banner-only 判
   harness-error、缓存命中不计 PASS、fresh 覆盖、作废保留记录、批次 shell/env/prefix 自动套用、
   logic 变异逐 trial 部分击杀不算 killed、harness-error 基线不计击杀）。
@@ -332,8 +360,10 @@ dsh-battle-tiers/
 - **合流失败不自动回滚**：冲突会 `merge --abort`；合流后验收失败会保留 merge commit 并停止，
   由副指挥官显式处理（避免自动 reset 破坏工作区）。
 - **审计只核对台账与证据文件**，不判断业务正确性；不变量是否写对，仍取决于主指挥官的架构判断。
-- **多战役**：`battle_init` 默认拒绝在有未结案战役时覆盖；`battle_init(force:true)` 可另起新战役。
-  每个战役的状态在 `.battle/campaigns/<id>/` 独立保存，**init 永不递归删除 `.battle`**（这是 EPERM 的根因修复）。
+- **多战役**：`battle_init` 默认拒绝在有未结案战役时覆盖；`battle_init(force:true)` 可另起新战役，
+  之后用 `campaign` 参数并行寻址（完整/短 id）。每个战役的状态、worktree、分支、证据、报告在
+  `.battle/campaigns/<id>/` 下各自独立，**init 永不递归删除 `.battle`**（这是 EPERM 的根因修复）。
+  同一战役内的并发写没有跨进程锁，需由 lead 串行化同一批次的写操作。
 - **外部/旧版 campaign.json 兼容**：缺少 `worktree` 字段的批次会按 `id` 派生路径，不再抛 `paths[1] TypeError`；
   `stage` 为 `sealed/done/archived` 均视为终态。
 - **文件被占用（WSL/编辑器/残留进程锁目录）**：初始化不再依赖删除/重命名 `.battle`，因此锁住目录也能建新战役；

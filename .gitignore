@@ -2,5 +2,9 @@ node_modules/
 .e2e-repo/
 .regression-repo/
 .mutation-additive-repo/
+.mutation-patch-repo/
 .evidence-quality-repo/
+.team-fields-repo/
+.lenient-params-repo/
+.multi-campaign-repo/
 *.log

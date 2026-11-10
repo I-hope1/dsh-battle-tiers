@@ -106,7 +106,7 @@ export function apply(ctx, config) {
   /** 仅 battle_init 使用：必须是真实的 git 仓库根。 */
   const resolveRepoRoot = async (args, exec) => core.findRepoRoot(repoTarget(args, exec))
 
-  const load = (repo) => core.loadCampaign(repo)
+  const load = (repo, campaign) => core.loadCampaign(repo, campaign)
 
   const findBatch = (campaign, id) => {
     const wanted = String(id ?? '').trim().toLowerCase()
@@ -129,7 +129,7 @@ export function apply(ctx, config) {
   // ── 1. 战役建立 ──────────────────────────────────────────────
   register({
     name: 'battle_init',
-    description: '【主指挥官】建立战役：把人类目标固化为不变量、批次边界、验收命令与证据要求，写入 .battle/campaign.json。派发前调用一次；不读取源码。',
+    description: '【主指挥官】建立战役：把人类目标固化为不变量、批次边界、验收命令与证据要求，写入 .battle/campaigns/<id>/campaign.json。派发前调用一次；不读取源码。同仓库多战役并行时用 force=true 另起，之后所有工具用 campaign 参数寻址。',
     parameters: {
       goal: { type: 'string', required: true, description: '战役目标（人类意图，一句话）' },
       invariants: {
@@ -233,11 +233,14 @@ export function apply(ctx, config) {
   register({
     name: 'battle_status',
     description: '读取当前战役的压缩状态（阶段/批次/证据计数/缺口），不返回源码。任何角色可用。',
-    parameters: { repo: { type: 'string', description: '仓库路径；缺省用会话工作目录' } },
+    parameters: {
+      campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
+      repo: { type: 'string', description: '仓库路径；缺省用会话工作目录' },
+    },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
-      return core.campaignSummary(repo, load(repo))
+      return core.campaignSummary(repo, load(repo, args.campaign))
     },
   })
 
@@ -247,12 +250,13 @@ export function apply(ctx, config) {
     description: '【副指挥官】为批次生成战术指令包（边界/不变量/验收/证据要求/提交规范），写入 .battle/campaigns/<campaign-id>/briefs/<batch-id>.md（路径随战役隔离，返回值里有绝对/相对路径）并返回全文，供派发时附给子代理。',
     parameters: {
       batch: { type: 'string', required: true, description: '批次 id' },
+      campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       repo: { type: 'string' },
     },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
-      const campaign = load(repo)
+      const campaign = load(repo, args.campaign)
       const batch = findBatch(campaign, args.batch)
       const file = core.writeBrief(repo, campaign, batch)
       await core.saveCampaign(repo, campaign)
@@ -276,12 +280,13 @@ export function apply(ctx, config) {
       spawn: { type: 'boolean', description: '是否立即拉起执行者，默认 true' },
       mode: { type: 'string', enum: ['auto', 'team', 'subagent'], description: 'auto（默认，优先团队成员）/ team（必须是 Team Lead）/ subagent（旧行为）' },
       base: { type: 'string', description: '自定义 worktree 基线（commit/branch）' },
+      campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       repo: { type: 'string' },
     },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
-      const campaign = load(repo)
+      const campaign = load(repo, args.campaign)
       const requestedBatches = asJsonShape(args.batches, 'batches') ?? []
       const ids = requestedBatches.length ? requestedBatches : args.batch ? [args.batch] : []
       const results = await core.dispatchBatches(repo, campaign, ids, { base: args.base })
@@ -465,12 +470,13 @@ export function apply(ctx, config) {
       },
       fresh: { type: 'boolean', description: '声明本次是新执行（禁用缓存命中启发式）；用于明确知道结果确实来自本次运行' },
       note: { type: 'string', description: '证据备注（写进台账与日志，便于审计复现）' },
+      campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       repo: { type: 'string' },
     },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
-      const campaign = load(repo)
+      const campaign = load(repo, args.campaign)
       const { record } = await core.runProbe(repo, campaign, {
         cmd: args.cmd,
         batch: args.batch,
@@ -534,12 +540,13 @@ export function apply(ctx, config) {
         description: '额外环境变量（覆盖批次 env）；也接受 JSON 字符串',
       },
       note: { type: 'string', description: '变异检查备注（写进台账与日志）' },
+      campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       repo: { type: 'string' },
     },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
-      const campaign = load(repo)
+      const campaign = load(repo, args.campaign)
       const { record } = await core.runMutation(repo, campaign, {
         batch: args.batch,
         testCmd: args.test_cmd,
@@ -571,12 +578,13 @@ export function apply(ctx, config) {
         ],
         description: '合流顺序；也接受 JSON 字符串',
       },
+      campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       repo: { type: 'string' },
     },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
-      const campaign = load(repo)
+      const campaign = load(repo, args.campaign)
       const results = await core.mergeTrain(repo, campaign, asJsonShape(args.batches, 'batches'))
       const lines = ['## 合流结果']
       for (const item of results) {
@@ -595,13 +603,14 @@ export function apply(ctx, config) {
     name: 'battle_report',
     description: '【副指挥官】汇总战役与证据台账，生成 docs(status)/BATTLE-*-ANALYSIS.md 高信噪比战报（摘要/退出码/哈希/缺口）并返回压缩文本。主指挥官读它，不读源码。',
     parameters: {
+      campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       repo: { type: 'string' },
       write: { type: 'boolean', description: '是否落盘，默认 true' },
     },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
-      const campaign = load(repo)
+      const campaign = load(repo, args.campaign)
       const report = await core.reportCampaign(repo, campaign, { write: args.write !== false })
       logger('info', `report ${campaign.id}: ${report.gaps.length} gaps`)
       return `战报路径: ${report.reportPath ?? '(未落盘)'}\n\n${report.markdown}`
@@ -612,11 +621,14 @@ export function apply(ctx, config) {
   register({
     name: 'battle_audit',
     description: '【主指挥官】零信任机械审计（不读源码）：检查不变量覆盖、验收探针、变异击杀、合流证据、no-op 空分支、越界改动与证据日志哈希完整性；已作废证据与 harness-error 证据自动排除出 PASS/击杀，输出 PASS/REJECT 与阻断项。',
-    parameters: { repo: { type: 'string' } },
+    parameters: {
+      campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
+      repo: { type: 'string' },
+    },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
-      const campaign = load(repo)
+      const campaign = load(repo, args.campaign)
       const audit = await core.auditCampaign(repo, campaign)
       logger('info', `audit ${campaign.id}: ${audit.verdict}`)
       return audit.markdown
@@ -631,12 +643,13 @@ export function apply(ctx, config) {
       evidence_id: { type: 'string', required: true, description: '证据 id（如 ev-xxxx / mut-xxxx）' },
       reason: { type: 'string', required: true, description: '作废理由（写进台账，审计会显示）' },
       superseded_by: { type: 'string', description: '替代该证据的新证据 id（可选）' },
+      campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       repo: { type: 'string' },
     },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
-      const campaign = load(repo)
+      const campaign = load(repo, args.campaign)
       const record = await core.invalidateEvidence(repo, campaign, args.evidence_id, args.reason, args.superseded_by)
       logger('info', `invalidate ${campaign.id} ${record.id}`)
       return [
@@ -653,13 +666,14 @@ export function apply(ctx, config) {
     name: 'battle_seal',
     description: '结案：审计必须 PASS；把战报以 docs(status) 提交到基线分支，并清理 worktree（保留分支与证据）。',
     parameters: {
+      campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       repo: { type: 'string' },
       cleanup: { type: 'boolean', description: '是否清理 worktree，默认 true' },
     },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
-      const campaign = load(repo)
+      const campaign = load(repo, args.campaign)
       const result = await core.sealCampaign(repo, campaign, { cleanup: args.cleanup !== false })
       if (!result.sealed) {
         return `结案被拒绝（审计 ${result.audit.verdict}）\n\n${result.audit.markdown}`
@@ -681,7 +695,10 @@ export function apply(ctx, config) {
   register({
     name: 'battle_tiers_info',
     description: '诊断本插件：列出三层角色预设的注册健康状态（含 broken 原因）与工具清单；传入 repo 时附带当前战役概览。',
-    parameters: { repo: { type: 'string', description: '可选：附带该仓库当前战役概览' } },
+    parameters: {
+      campaign: { type: 'string', description: '可选：查看指定战役概览' },
+      repo: { type: 'string', description: '可选：附带该仓库当前战役概览' },
+    },
     output: textOutput,
     async execute(args, exec) {
       const presets = await ctx.agentPresets.list()
@@ -702,7 +719,7 @@ export function apply(ctx, config) {
       if (args.repo) {
         try {
           const repo = await resolveRepo(args, exec)
-          lines.push('', core.campaignSummary(repo, load(repo)))
+          lines.push('', core.campaignSummary(repo, load(repo, args.campaign)))
         } catch (error) {
           lines.push('', `战役概览不可用: ${messageOf(error)}`)
         }
