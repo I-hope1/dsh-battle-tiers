@@ -7,7 +7,7 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, unlinkSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 /** 仓库内的战役状态目录（由 .git/info/exclude 排除，不污染工作区）。 */
@@ -737,6 +737,7 @@ export function buildBrief(repo, campaign, batch) {
         '  - **纯新增多个文件**（没有既有实现被修改）→ 用 logic 变异：`strategy:"logic"`, `mutations:[{path, find, replace}]`，',
         '    在新增实现里做确定性小改写（如 `return a + b` → `return a - b`），测试必须失败。',
         '    `mutations` 默认每个改写独立 trial（共用一条 baseline），全部 trial 都被击穿才算 killed；要合并成一次跑用 `combine:true`。',
+        '    也可以直接应用 unified diff：`patch:"<diff 文本或 worktree 内 .patch 文件>"`，或 `mutations:[{patch:"..."}]` / `[{patchFile:"..."}]`；工具会先 --check、再应用、跑测试、反向恢复并校验原字节。',
         '    不要用 revert：删除新增文件只会造成“缺文件/依赖缺失”的编译失败，不能证明测试覆盖新逻辑（工具会判 unsuitable）。',
         '  - 若确实没有可执行测试覆盖（纯文档/配置/脚手架），在 `battle_init` 设 `require_mutation:false`，并在战报写明理由。',
       ].join('\n')
@@ -1040,9 +1041,87 @@ export function probeText(record) {
 // 变异检查（反假阳性）
 // ───────────────────────────────────────────────────────────────
 
-async function applyPatch(cwd, patch, reverse) {
-  const args = ['apply', ...(reverse ? ['-R'] : []), '--binary', '--whitespace=nowarn', '-']
+async function applyPatch(cwd, patch, reverse, check = false) {
+  const args = ['apply', ...(reverse ? ['-R'] : []), ...(check ? ['--check'] : []), '--binary', '--whitespace=nowarn', '-']
   return spawnCapture('git', args, { cwd, input: patch, timeoutMs: 120_000 })
+}
+
+/** 识别 unified diff 文本（支持 git diff / 普通 diff）。 */
+function looksLikeUnifiedDiff(text) {
+  const value = String(text ?? '')
+  return /^diff --git /m.test(value) || (/^--- /m.test(value) && /^\+\+\+ /m.test(value) && /^@@ /m.test(value))
+}
+
+/** 从补丁头提取涉及的 worktree 相对路径（a/b 两侧，覆盖新建/删除/重命名）。 */
+function patchPathsOf(text) {
+  const paths = []
+  const push = (value) => {
+    const path = String(value ?? '').trim()
+    if (path && path !== '/dev/null' && !paths.includes(path)) paths.push(path)
+  }
+  const source = String(text ?? '')
+  let match
+  const gitRe = /^diff --git a\/(.+?) b\/(.+)$/gm
+  while ((match = gitRe.exec(source)) !== null) {
+    push(match[1])
+    push(match[2])
+  }
+  const minusRe = /^--- a\/(.+)$/gm
+  while ((match = minusRe.exec(source)) !== null) push(match[1])
+  const plusRe = /^\+\+\+ b\/(.+)$/gm
+  while ((match = plusRe.exec(source)) !== null) push(match[1])
+  return paths
+}
+
+/** 校验补丁/变异里的路径只能是 worktree 内相对路径。 */
+function assertRelativePath(value, label) {
+  const path = String(value ?? '').trim()
+  if (!path) throw new Error(`${label} 不能为空`)
+  if (isAbsolute(path) || path.split(/[\\/]/).includes('..')) {
+    throw new Error(`${label} 必须是 worktree 内的相对路径: ${path}`)
+  }
+  return path
+}
+
+/**
+ * 解析一条 mutation：纯补丁（patch 文本 / patch 文件路径 / patchFile）或确定性改写。
+ * @returns {{kind:'patch', text:string, label:string, paths:string[]} | {kind:'replace', path:string, file:string, find:string, replace:string} | null}
+ */
+function resolveMutation(cwd, mutation) {
+  const inline = typeof mutation?.patch === 'string' ? mutation.patch.trim() : ''
+  const fileRef = typeof mutation?.patchFile === 'string' ? mutation.patchFile.trim() : ''
+  if (inline && fileRef) throw new Error('mutations[] 不能同时给 patch 与 patchFile')
+  const readPatchFile = (reference, label) => {
+    const relativePath = assertRelativePath(reference, label)
+    const path = resolve(cwd, relativePath)
+    if (!existsSync(path)) throw new Error(`${label} 不存在: ${relativePath}`)
+    const text = readFileSync(path, 'utf8')
+    if (!text.trim()) throw new Error(`${label} 内容为空: ${relativePath}`)
+    return { kind: 'patch', text: text.endsWith('\n') ? text : `${text}\n`, label: relativePath, paths: patchPathsOf(text) }
+  }
+  if (fileRef) return readPatchFile(fileRef, 'mutations[].patchFile')
+  if (inline) {
+    if (looksLikeUnifiedDiff(inline)) {
+      return { kind: 'patch', text: inline.endsWith('\n') ? inline : `${inline}\n`, label: '(inline patch)', paths: patchPathsOf(inline) }
+    }
+    return readPatchFile(inline, 'mutations[].patch')
+  }
+  if (mutation?.path === undefined && mutation?.find === undefined) return null
+  const relativePath = assertRelativePath(mutation?.path, 'mutations[].path')
+  const path = resolve(cwd, relativePath)
+  if (!existsSync(path)) throw new Error(`mutations[].path 不存在: ${relativePath}`)
+  const find = String(mutation?.find ?? '')
+  if (!find) throw new Error(`mutations[].find 不能为空 (${relativePath})；纯补丁请用 patch / patchFile`)
+  return { kind: 'replace', path: relativePath, file: path, find, replace: String(mutation?.replace ?? '') }
+}
+
+/** 归一化并校验一组 mutation（在应用前一次性失败，避免半应用状态）。 */
+function normalizeMutations(cwd, mutations) {
+  return mutations.map((mutation, index) => {
+    const resolved = resolveMutation(cwd, mutation)
+    if (!resolved) throw new Error(`mutations[${index}] 无效：需要 patch / patchFile 或 path+find+replace`)
+    return resolved
+  })
 }
 
 /**
@@ -1081,42 +1160,86 @@ async function detectChangeShape(cwd, base, paths) {
 
 /** 应用一组确定性改写，返回 undo()：按原字节恢复并校验哈希。 */
 async function applyMutations(cwd, mutations) {
-  const originals = []
-  const undo = () => {
+  const ops = []
+  /** 补丁涉及文件的原始字节快照：git apply 会受 autocrlf/eol 影响，必须按字节恢复。 */
+  const backups = new Map()
+  const remember = (relativePath) => {
+    if (backups.has(relativePath)) return
+    const path = resolve(cwd, relativePath)
+    backups.set(relativePath, existsSync(path) ? { existed: true, data: readFileSync(path) } : { existed: false })
+  }
+  const restorePatchFiles = (paths) => {
     let ok = true
-    for (const item of originals) {
-      try { writeFileSync(item.file, item.original, 'utf8') } catch { ok = false }
+    for (const relativePath of [...paths].reverse()) {
+      const backup = backups.get(relativePath)
+      if (!backup) continue
+      const path = resolve(cwd, relativePath)
+      try {
+        if (backup.existed) {
+          mkdirSync(dirname(path), { recursive: true })
+          writeFileSync(path, backup.data)
+        } else if (existsSync(path)) {
+          unlinkSync(path)
+        }
+      } catch {
+        ok = false
+      }
     }
-    for (const item of originals) {
-      try { if (sha256(readFileSync(item.file, 'utf8')) !== sha256(item.original)) ok = false } catch { ok = false }
+    return ok
+  }
+  const undo = async () => {
+    // 反向撤销：按应用顺序逆序执行（先撤补丁，再还原 find/replace），避免互相覆盖。
+    let ok = true
+    for (const op of [...ops].reverse()) {
+      if (op.kind === 'replace') {
+        try { writeFileSync(op.file, op.original, 'utf8') } catch { ok = false }
+        try { if (sha256(readFileSync(op.file, 'utf8')) !== sha256(op.original)) ok = false } catch { ok = false }
+        continue
+      }
+      if (op.paths.length > 0) {
+        if (!restorePatchFiles(op.paths)) ok = false
+      } else {
+        // 无法从补丁头解析路径时退回反向 apply（无法保证 autocrlf 字节一致，但至少恢复内容）。
+        const result = await applyPatch(cwd, op.text, true)
+        if (result.code !== 0) ok = false
+      }
+    }
+    for (const [relativePath, backup] of backups) {
+      const path = resolve(cwd, relativePath)
+      const actual = existsSync(path) ? sha256(readFileSync(path)) : null
+      if (!backup.existed && actual !== null) ok = false
+      if (backup.existed && actual !== sha256(backup.data)) ok = false
     }
     return ok
   }
   try {
     for (const mutation of mutations) {
-      const relativePath = String(mutation?.path ?? '').trim()
-      if (!relativePath) throw new Error('mutations[].path 不能为空')
-      if (isAbsolute(relativePath) || relativePath.split(/[\\/]/).includes('..')) {
-        throw new Error(`mutations[].path 必须是 worktree 内的相对路径: ${relativePath}`)
+      if (mutation.kind === 'patch') {
+        for (const relativePath of mutation.paths) remember(relativePath)
+        const check = await applyPatch(cwd, mutation.text, false, true)
+        if (check.code !== 0) {
+          throw new Error(`补丁无法应用${mutation.label ? ` (${mutation.label})` : ''}: ${(check.stderr || check.stdout).trim().slice(0, 300)}`)
+        }
+        const applied = await applyPatch(cwd, mutation.text, false)
+        if (applied.code !== 0) {
+          throw new Error(`应用补丁失败: ${(applied.stderr || applied.stdout).trim().slice(0, 300)}`)
+        }
+        ops.push({ kind: 'patch', text: mutation.text, paths: mutation.paths })
+        continue
       }
-      const file = resolve(cwd, relativePath)
-      if (!existsSync(file)) throw new Error(`mutations[].path 不存在: ${relativePath}`)
-      const original = readFileSync(file, 'utf8')
-      const find = String(mutation?.find ?? '')
-      const replace = String(mutation?.replace ?? '')
-      if (!find) throw new Error(`mutations[].find 不能为空 (${relativePath})`)
-      const occurrences = original.split(find).length - 1
+      const original = readFileSync(mutation.file, 'utf8')
+      const occurrences = original.split(mutation.find).length - 1
       if (occurrences !== 1) {
-        throw new Error(`mutations[].find 在 ${relativePath} 中出现 ${occurrences} 次（必须恰好 1 次，避免歧义）`)
+        throw new Error(`mutations[].find 在 ${mutation.path} 中出现 ${occurrences} 次（必须恰好 1 次，避免歧义）`)
       }
-      originals.push({ file, original })
-      writeFileSync(file, original.replace(find, replace), 'utf8')
+      ops.push({ kind: 'replace', file: mutation.file, original })
+      writeFileSync(mutation.file, original.replace(mutation.find, mutation.replace), 'utf8')
     }
   } catch (error) {
-    undo()
+    await undo()
     throw error
   }
-  return { undo, applied: originals.map((item) => item.file) }
+  return { undo, applied: ops.map((op) => op.kind === 'patch' ? '(patch)' : op.file) }
 }
 
 function joinTrialLogs(baseline, trials) {
@@ -1165,7 +1288,9 @@ export async function runMutation(repo, campaign, input) {
   if (!existsSync(cwd)) throw new Error(`批次 ${batch.id} 的 worktree 不存在，先 battle_dispatch`)
   const base = input.baseCommit ?? batch.baseCommit ?? campaign.baseCommit
   const paths = Array.isArray(input.paths) ? input.paths.filter(Boolean) : []
-  const mutations = Array.isArray(input.mutations) ? input.mutations.filter(Boolean) : []
+  const rawMutations = Array.isArray(input.mutations) ? input.mutations.filter(Boolean) : []
+  if (typeof input.patch === 'string' && input.patch.trim()) rawMutations.push({ patch: input.patch })
+  const mutations = rawMutations
   const requestedStrategy = input.strategy === 'revert' || input.strategy === 'logic' ? input.strategy : 'auto'
   const timeoutMs = Number.isFinite(input.timeoutMs) && input.timeoutMs > 0 ? input.timeoutMs : DEFAULT_PROBE_TIMEOUT_MS
   const combine = input.combine === true
@@ -1193,11 +1318,7 @@ export async function runMutation(repo, campaign, input) {
     additiveOnly: shape.additiveOnly,
     trackedAdditions: shape.tracked.filter((entry) => entry.status === 'A').map((entry) => entry.file),
     untrackedAdditions: shape.untracked,
-    mutations: mutations.map((mutation) => ({
-      path: String(mutation?.path ?? ''),
-      findSha256: sha256(String(mutation?.find ?? '')),
-      replaceSha256: sha256(String(mutation?.replace ?? '')),
-    })),
+    mutations: [],
     trials: [],
     trialCount: 0,
     killedCount: 0,
@@ -1216,7 +1337,7 @@ export async function runMutation(repo, campaign, input) {
   }
 
   if (mutations.length > 0 && requestedStrategy === 'revert') {
-    record.reason = 'strategy=revert 与 mutations 冲突：逻辑改写请用 strategy=logic'
+    record.reason = 'strategy=revert 与 mutations/patch 冲突：逻辑改写或补丁变异请用 strategy=logic'
     await appendEvidence(repo, campaign, record, null)
     return { record, text: mutationText(record) }
   }
@@ -1258,7 +1379,20 @@ export async function runMutation(repo, campaign, input) {
 
   if (mutations.length > 0) {
     record.strategy = 'logic'
-    const groups = combine ? [mutations] : mutations.map((mutation) => [mutation])
+    let normalized
+    try {
+      normalized = normalizeMutations(cwd, mutations)
+    } catch (error) {
+      record.verdict = 'error'
+      record.reason = `变异定义无效: ${messageOf(error)}`
+      record.durationMs = Date.now() - started
+      await appendEvidence(repo, campaign, record, baseline)
+      return { record, text: mutationText(record) }
+    }
+    record.mutations = normalized.map((mutation) => mutation.kind === 'patch'
+      ? { kind: 'patch', label: mutation.label, patchSha256: sha256(mutation.text), paths: mutation.paths }
+      : { kind: 'replace', path: mutation.path, findSha256: sha256(mutation.find), replaceSha256: sha256(mutation.replace) })
+    const groups = combine ? [normalized] : normalized.map((mutation) => [mutation])
     let restoreOk = true
     let lastMutated = baseline
     let applyFailed = false
@@ -1276,7 +1410,7 @@ export async function runMutation(repo, campaign, input) {
       try {
         mutated = await runCommand(testCmd, { cwd, shell, timeoutMs, signal: input.signal, env })
       } finally {
-        if (!applied.undo()) restoreOk = false
+        if (!(await applied.undo())) restoreOk = false
       }
       const harness = detectHarnessError(mutated)
       const killed = !mutated.timedOut && mutated.code !== 0 && !harness.harnessError
@@ -1285,7 +1419,8 @@ export async function runMutation(repo, campaign, input) {
         record.harnessErrorReason = harness.reason
       }
       record.trials.push({
-        paths: group.map((mutation) => String(mutation?.path ?? '')),
+        paths: group.flatMap((mutation) => mutation.kind === 'patch' ? mutation.paths : [mutation.path]),
+        kinds: group.map((mutation) => mutation.kind),
         mutatedExit: mutated.code,
         killed,
         harnessError: harness.harnessError,
@@ -1428,7 +1563,8 @@ export function mutationText(record) {
   }
   ;(record.trials ?? []).forEach((trial, index) => {
     const state = trial.killed ? 'KILLED' : trial.harnessError ? 'harness-error' : 'survived'
-    lines.push(`- trial ${index + 1}: ${trial.paths.join(', ') || '(revert)'} → ${state}（exit ${trial.mutatedExit}）`)
+    const kindTag = Array.isArray(trial.kinds) && trial.kinds.includes('patch') ? ' · patch' : ''
+    lines.push(`- trial ${index + 1}: ${trial.paths.join(', ') || '(revert)'}${kindTag} → ${state}（exit ${trial.mutatedExit}）`)
     for (const failure of (trial.failureLines ?? []).slice(0, 3)) lines.push(`  · 变红: ${failure}`)
   })
   if (record.harnessError) lines.push(`- ⚠ harness-error：${record.harnessErrorReason}；该记录不计入击杀`)

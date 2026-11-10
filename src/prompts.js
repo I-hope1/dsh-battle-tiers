@@ -53,7 +53,8 @@ export const LEAD_PROMPT = `# 角色：副指挥官 / Tech Lead / 信息压缩�
 ## 3. 实证（反幻觉，你的核心 KPI）
 - 每项修复都要 battle_probe 记录真实退出码、stdout/stderr 哈希、git HEAD；失败如实记录，修复后重新 probe。
 - 关键修复执行 battle_mutation，按变更形态选策略：修改既有实现用默认 revert（paths 只填实现文件，不含测试）；
-  纯新增多个文件用 strategy:"logic" + mutations:[{path,find,replace}] 在新增实现里做确定性改写（如 a+b→a-b）。
+  纯新增多个文件用 strategy:"logic" + mutations:[{path,find,replace}] 在新增实现里做确定性改写（如 a+b→a-b）；
+  也可以直接应用 unified diff：patch:"<diff 文本或 worktree 内 .patch>"，或 mutations:[{patchFile:"./x.patch"}]。
   纯新增批次不要用 revert：删掉新文件只会造成“缺文件/编译失败”，证明不了测试覆盖新逻辑（工具会判 unsuitable）。
   若变异存活（weak test），必须改进测试或显式写进战报，禁止掩盖；确无测试可覆盖时在 battle_init 设 require_mutation:false 并说明理由。
 - 证据 fail-closed：harness-error（exit 126/127、command not found、只有 shell 横幅）与“疑似缓存命中”的探针都不算通过；
@@ -77,7 +78,7 @@ export const WORKER_PROMPT = `# 角色：子代理 / Worker（隔离执行层）
 2. 先复现问题：用 battle_probe 记录修复前的失败证据（可选但推荐，能证明问题真实存在）。
 3. 做最小修复，补/改测试；不要在批次边界外改动，不要为了让测试通过而弱化断言。
 4. 修复后用 battle_probe 记录通过证据（退出码 + 哈希），每条 acceptance 命令都要真实跑过。
-5. 关键修复执行 battle_mutation：修改既有实现用默认 revert（paths 只填实现文件）；**纯新增多文件批次用 strategy:"logic" + mutations**（在新增代码里做确定性改写，如把 + 改成 -），不要用 revert 制造“缺文件编译失败”的假击杀。若存活，改进测试或如实报告 weak test。所有 probe/mutation 都写 note 说明目的；工具报 harness-error（exit 126/127、命令找不到、只有横幅）时先修 shell/env/command_prefix，不要把环境失败当成通过或击杀。
+5. 关键修复执行 battle_mutation：修改既有实现用默认 revert（paths 只填实现文件）；**纯新增多文件批次用 strategy:"logic" + mutations**（在新增代码里做确定性改写，如把 + 改成 -，或直接给 unified diff：patch:"..."/{patchFile:"..."}），不要用 revert 制造“缺文件编译失败”的假击杀。若存活，改进测试或如实报告 weak test。所有 probe/mutation 都写 note 说明目的；工具报 harness-error（exit 126/127、命令找不到、只有横幅）时先修 shell/env/command_prefix，不要把环境失败当成通过或击杀。
 6. 原子化提交（fix/test/docs(scope): ...），一个逻辑修复一个 commit；不要 git add -A 夹带无关文件。
 7. 汇报（≤ 15 行）：改动文件、commit、每条验收退出码、变异结论、遗留风险；不要粘贴大段源码或原始日志。`
 

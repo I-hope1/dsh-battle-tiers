@@ -194,7 +194,7 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
 | `battle_brief` | 生成战术指令包 | `batch`, `repo?` | BRIEF 全文 + 路径 |
 | `battle_dispatch` | 建 worktree + 分支 + BRIEF；spawn 时拉起 **durable Team 成员**（无 Team 服务回退子代理），并自动建共享任务 | `batch`/`batches[]`, `spawn=true`, `mode?(auto/team/subagent)`, `base?` | 分支/worktree/成员名/任务 id |
 | `battle_probe` | 运行探针、记账 | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `timeout_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（harness-error / stale / dirty）/ 日志路径 |
-| `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（logic）, `combine?`, `paths[]`（revert，仅实现文件）, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 恢复校验 |
+| `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写或 unified diff 补丁，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（`{path,find,replace}` 或 `{patch|patchFile}`）, `patch?`（单条 diff/补丁文件路径）, `combine?`, `paths[]`（revert，仅实现文件）, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 恢复校验 |
 | `battle_merge` | 梯队合流 + 逐批验收 | `batches[]?` | 每批 merge commit / 失败点 |
 | `battle_report` | 生成 `docs(status)` 战报 | `repo?`, `write?` | 压缩战报 markdown |
 | `battle_invalidate` | 作废不可信证据（保留记录，排除计数） | `evidence_id`, `reason`, `superseded_by?` | 作废后的记录摘要 |
@@ -249,10 +249,14 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
    `git apply -R` 反向应用 → 跑测试必须失败 → 正向恢复并校验 diff 哈希一致。
    只有「基线通过 + 变异失败 + 恢复一致」才记 `killed`。
 2. **logic（纯新增多个文件）**：在新增实现里做调用方指定的确定性改写
-   （`mutations:[{path, find, replace}]`，`find` 必须恰好出现 1 次，如 `return a + b` → `return a - b`）→
-   跑测试必须失败 → 按原字节恢复并校验。多个 `mutations` 默认逐 trial 独立执行：
-   共用一条 baseline，每个改写单独应用/跑测试/恢复并各自判定击杀，**全部 trial 被击杀才算 killed**；
-   要合并成一次跑用 `combine:true`。每个 trial 记录 `mutatedExit` 与变红失败行（`failureLines`）。
+   （`mutations:[{path, find, replace}]`，`find` 必须恰好出现 1 次，如 `return a + b` → `return a - b`），
+   或直接应用 **unified diff 补丁**（`patch:"<diff 文本或 worktree 内 .patch 文件>"`、
+   `mutations:[{patch:"..."}]`、`mutations:[{patchFile:"./mutation.patch"}]`）→
+   跑测试必须失败 → 恢复用**补丁前字节快照**（规避 Windows `git apply` 的 autocrlf/eol 转换），
+   绝不把“补丁没打上/没恢复”当成击杀；补丁先 `git apply --check` 再应用，恢复后逐文件字节哈希校验。
+   多个 `mutations` 默认逐 trial 独立执行：共用一条 baseline，每个改写/补丁单独应用、跑测试、恢复并各自判定击杀，
+   **全部 trial 被击杀才算 killed**；要合并成一次跑用 `combine:true`。每个 trial 记录 `kinds`、`mutatedExit`
+   与变红失败行（`failureLines`）。
 
 **为什么纯新增不能 revert**：删除新增文件只会让导入/编译失败（尤其“缺任意一个都编译不过”的批次），
 这只证明了文件存在性，不能证明测试覆盖了新逻辑——属于假阳性。因此：
@@ -295,6 +299,8 @@ dsh-battle-tiers/
   - 预设健康：`battle_tiers_info` → `battle-commander / battle-lead / battle-worker` 全部 healthy。
 - **纯新增变异策略**：`node test/mutation-additive.mjs` → **ALL PASS**（auto 判 `unsuitable`、
   logic 变异击杀并按原字节恢复、显式 revert 记 `ablation-only`、审计阻断项提示改用 logic）。
+- **补丁变异**：`node test/mutation-patch.mjs` → **ALL PASS**（inline diff / .patch 文件路径 / `patchFile`
+  三种入口击杀并恢复；存活补丁判 weak test；非法补丁与越界路径 fail-closed 且工作区不变；replace+patch 混合 trial）。
 - **证据质量**：`node test/evidence-quality.mjs` → **ALL PASS**（127/not recognized/banner-only 判
   harness-error、缓存命中不计 PASS、fresh 覆盖、作废保留记录、批次 shell/env/prefix 自动套用、
   logic 变异逐 trial 部分击杀不算 killed、harness-error 基线不计击杀）。

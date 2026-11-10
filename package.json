@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/dsh-battle-tiers",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "三层异构指挥体系：人类 → 主指挥官（盲态）→ 副指挥官（Tech Lead）→ 子代理。批次/不变量契约、Git worktree 隔离派发、实证探针与变异检查、合流列车、战报与零信任审计",
   "type": "module",
   "main": "./lib/index.js",
@@ -34,7 +34,7 @@
   },
   "scripts": {
     "build": "bash scripts/build.sh",
-    "test": "node test/e2e.mjs && node test/regression.mjs && node test/mutation-additive.mjs && node test/evidence-quality.mjs && node test/presets.mjs && node test/team-fields.mjs"
+    "test": "node test/e2e.mjs && node test/regression.mjs && node test/mutation-additive.mjs && node test/mutation-patch.mjs && node test/evidence-quality.mjs && node test/presets.mjs && node test/team-fields.mjs"
   },
   "engines": {
     "dsh": ">=0.2.1-rc <0.3.0-0",
