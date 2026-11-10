@@ -202,6 +202,11 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
 | `battle_seal` | 审计通过后提交战报 + 清 worktree | `cleanup?` | commit / 清理清单 |
 | `battle_tiers_info` | 预设健康诊断 + 战役概览 | `repo?` | 预设 healthy/broken |
 
+所有数组/对象参数（`mutations` / `batches` / `invariants` / `paths` / `env` 等）**同时接受 JSON 字符串**：
+模型或中间层把嵌套参数二次 JSON 编码时（例如 `mutations: "[{...}]"`），工具会自动解析；
+解析失败仍 fail-closed 并指出字段名（`mutations 必须是数组；收到字符串但无法解析为 JSON`），
+不会出现不可操作的 `invalid arguments: must be an array` 死循环。
+
 所有工具都做了 **worktree 感知**：执行者在 `.battle/worktrees/<batch>` 内调用时，
 会自动通过 `git-common-dir` 回溯到持有 `.battle/` 的主仓库；批次 id 大小写不敏感。
 
@@ -301,6 +306,8 @@ dsh-battle-tiers/
   logic 变异击杀并按原字节恢复、显式 revert 记 `ablation-only`、审计阻断项提示改用 logic）。
 - **补丁变异**：`node test/mutation-patch.mjs` → **ALL PASS**（inline diff / .patch 文件路径 / `patchFile`
   三种入口击杀并恢复；存活补丁判 weak test；非法补丁与越界路径 fail-closed 且工作区不变；replace+patch 混合 trial）。
+- **宽容参数解析**：`node test/lenient-params.mjs` → **ALL PASS**（数组/对象参数接受 JSON 字符串，
+  `mutations` / `batches` / `invariants` / `env` 均可解析；非法字符串与错误类型 fail-closed）。
 - **证据质量**：`node test/evidence-quality.mjs` → **ALL PASS**（127/not recognized/banner-only 判
   harness-error、缓存命中不计 PASS、fresh 覆盖、作废保留记录、批次 shell/env/prefix 自动套用、
   logic 变异逐 trial 部分击杀不算 killed、harness-error 基线不计击杀）。
