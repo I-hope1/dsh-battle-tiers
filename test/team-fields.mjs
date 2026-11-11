@@ -55,5 +55,15 @@ assert.doesNotMatch(summary, /child-abc/, '有 teamMember 时不再显示裸 spa
 // 重新加载时保留字段（normalizeCampaign 不得丢字段）
 const renormalized = core.loadCampaign(ROOT)
 assert.equal(renormalized.batches[0].teamMember, 'batch-a')
+
+// 团队复用池：teamWorkers 持久化（roster 只增不减，记录创建/复用的成员便于 release）
+assert.deepEqual(renormalized.teamWorkers, [], '战役默认无 teamWorkers')
+renormalized.teamWorkers = [{ name: 'batch-a', id: 'sess-1', createdAt: '2026-01-01T00:00:00.000Z', batches: ['A'] }]
+await core.saveCampaign(ROOT, renormalized)
+const withWorkers = core.loadCampaign(ROOT)
+assert.equal(withWorkers.teamWorkers[0].name, 'batch-a')
+assert.equal(withWorkers.teamWorkers[0].id, 'sess-1')
+assert.deepEqual(withWorkers.teamWorkers[0].batches, ['A'])
+console.log('✓ teamWorkers 复用池持久化）')
 console.log('✓ teamMember / teamTaskId 持久化 + battle_status 显示 team:<name>')
 console.log('\nTEAM-FIELDS: ALL PASS')

@@ -402,6 +402,15 @@ function normalizeCampaign(campaign, repo) {
   campaign.schema = campaign.schema ?? 'dsh-battle-tiers/1'
   campaign.stateDir = typeof campaign.stateDir === 'string' && campaign.stateDir.trim() ? campaign.stateDir : STATE_DIR
   campaign.invariants = Array.isArray(campaign.invariants) ? campaign.invariants : []
+  // Agent Team roster 只增不减（平台无删除 API）；记录本战役创建/复用的成员，便于 release 与审计。
+  campaign.teamWorkers = (Array.isArray(campaign.teamWorkers) ? campaign.teamWorkers : [])
+    .filter((worker) => worker && typeof worker.name === 'string')
+    .map((worker) => ({
+      name: worker.name,
+      id: typeof worker.id === 'string' ? worker.id : null,
+      createdAt: worker.createdAt ?? null,
+      batches: Array.isArray(worker.batches) ? worker.batches : [],
+    }))
   campaign.batches = (Array.isArray(campaign.batches) ? campaign.batches : []).map((batch) => ({
     id: String(batch?.id ?? '?'),
     title: String(batch?.title ?? batch?.id ?? '?'),
@@ -686,6 +695,7 @@ export async function initCampaign(repo, input) {
     updatedAt: nowIso(),
     reportPath: null,
     sealCommit: null,
+    teamWorkers: [],
   }
   await ensureExclude(repo)
   mkdirSync(join(campaignStateDir(repo, campaign), 'evidence', 'logs'), { recursive: true })

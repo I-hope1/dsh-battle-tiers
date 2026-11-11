@@ -1,7 +1,7 @@
 # dsh-battle-tiers — 三层异构指挥体系
 
 把「人类 → 主指挥官（盲态）→ 副指挥官（Tech Lead）→ 批次执行者（Agent Team 成员 / Worktree 隔离）」这套调度，
-做成了 **DSH 插件 + 三个可运行时注册的 Agent 预设 + 12 个 `battle_*` 工具**。
+做成了 **DSH 插件 + 三个可运行时注册的 Agent 预设 + 13 个 `battle_*` 工具**。
 
 它不只是提示词分层：**信息防火墙是物理的**（主指挥官预设不挂文件/命令工具），
 **反幻觉是机械的**（探针退出码 + 输出哈希 + 变异检查 + 零信任审计），
@@ -80,6 +80,22 @@ sequenceDiagram
   副指挥官 → 批次执行者走 Team。teammate 会继承派发者的工具组合，因此派发提示词会明确写死
   “只在自己的 worktree 绝对路径内工作、不派发、不合流”。
 
+#### roster 只增不减（平台限制）与复用池
+
+DSH Agent Team 的 roster 是**只增不减**的：teammate 名字永久、失败成员也占名额，官方服务没有
+删除/退休 API；`interrupt_agent` 只停当前 turn，`send_message` 对 inactive 成员会冷恢复（反而更“活”），
+`maxMembers`（默认 16，本环境 profile 为 8）耗尽后无法再建成员。插件层提供三个应对：
+
+- **复用**：`battle_dispatch(reuse:true)`（或 `mode:"reuse"`）优先唤醒当前 Team 里 **inactive** 的 teammate
+  执行新批次，不新增 roster 行；成员名/任务复用，worktree/branch 仍按批次隔离。
+- **释放运行时**：`battle_release(member?)` 调 `subagents.drainChildren` 释放 inactive 成员的
+  Agent/内存（roster 行与名额仍保留），下次 `send_message` 会冷恢复；`battle_seal` 也会自动释放
+  本战役登记过的成员运行时。
+- **扩额**：长期项目在 profile 的 `@deepseek-ai/dsh-experimental-agent-team` 配置里调大 `maxMembers`；
+  或 `battle_dispatch(mode:"subagent")` 退回不进 roster 的子代理模式。
+
+`battle_tiers_info` / `battle_dispatch` 会报告当前 roster 人数与 inactive 数，方便判断是否需要复用/释放。
+
 ### 三个预设
 
 | 预设 id | 角色 | 工具（预设内） | 说明 |
@@ -137,7 +153,7 @@ dev_inject_plugin D:/Projects/dsh-battle-tiers
 
 注入/装配完成后：
 
-- Host 工具：`battle_init` … `battle_seal`、`battle_invalidate`、`battle_tiers_info`（12 个）
+- Host 工具：`battle_init` … `battle_seal`、`battle_invalidate`、`battle_release`、`battle_tiers_info`（13 个）
 - 运行时注册三个预设（模式选择器 / 设置 → Agent 预设 可见）
 - 卸载：`dev_uninject_plugin dsh-battle-tiers`
 
@@ -220,6 +236,7 @@ battle_audit(campaign="20261110151719-745f")
 | `battle_merge` | 梯队合流 + 逐批验收 | `batches[]?` | 每批 merge commit / 失败点 |
 | `battle_report` | 生成 `docs(status)` 战报 | `repo?`, `write?` | 压缩战报 markdown |
 | `battle_invalidate` | 作废不可信证据（保留记录，排除计数） | `evidence_id`, `reason`, `superseded_by?` | 作废后的记录摘要 |
+| `battle_release` | 释放 inactive 团队成员的运行时（roster 名额不回收） | `member?`, `campaign?` | 释放清单 + 平台限制说明 |
 | `battle_audit` | 零信任机械审计 | `repo?` | PASS/REJECT + 阻断项 |
 | `battle_seal` | 审计通过后提交战报 + 清 worktree | `cleanup?` | commit / 清理清单 |
 | `battle_tiers_info` | 预设健康诊断 + 战役概览 | `repo?` | 预设 healthy/broken |
@@ -307,7 +324,7 @@ dsh-battle-tiers/
 ├── src/
 │   ├── core.js       # 纯 Node 核心引擎（状态机 / git / 证据 / 审计 / 结案）
 │   ├── prompts.js    # 三个角色预设 + 人格提示词
-│   └── index.js      # DSH 插件入口：12 个 battle_* 工具 + 运行时注册预设
+│   └── index.js      # DSH 插件入口：13 个 battle_* 工具 + 运行时注册预设
 ├── lib/              # 构建产物（注入时读取）
 ├── scripts/build.sh  # node --check + 拷贝 + 依赖 junction
 ├── test/e2e.mjs      # 核心引擎端到端自测（临时 git 仓库）
