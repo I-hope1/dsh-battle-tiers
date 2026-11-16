@@ -90,6 +90,7 @@ const before = await core.runProbe(repo, campaign, {
   batch: 'A',
   label: 'before-fix',
   invariants: ['C1'],
+  baseline: true,
 })
 assert.equal(before.record.pass, false)
 assert.notEqual(before.record.exitCode, 0)

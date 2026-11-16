@@ -231,10 +231,10 @@ battle_audit(campaign="20261110151719-745f")
 | `battle_status` | 读战役状态/缺口 | `repo?` | markdown 摘要 |
 | `battle_brief` | 生成战术指令包 | `batch`, `repo?` | BRIEF 全文 + 路径 |
 | `battle_dispatch` | 建 worktree + 分支 + BRIEF；spawn 时拉起 **durable Team 成员**（无 Team 服务回退子代理），并自动建共享任务 | `batch`/`batches[]`, `spawn=true`, `mode?(auto/team/subagent)`, `base?` | 分支/worktree/成员名/任务 id |
-| `battle_probe` | 运行探针、记账 | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `timeout_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（harness-error / stale / dirty）/ 日志路径 |
-| `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写或 unified diff 补丁，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（`{path,find,replace}` 或 `{patch|patchFile}`）, `patch?`（单条 diff/补丁文件路径）, `combine?`, `paths[]`（revert，仅实现文件）, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 恢复校验 |
-| `battle_merge` | 梯队合流 + 逐批验收 | `batches[]?` | 每批 merge commit / 失败点 |
-| `battle_report` | 生成 `docs(status)` 战报 | `repo?`, `write?` | 压缩战报 markdown |
+| `battle_probe` | 运行探针、记账 | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `baseline?`, `timeout_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（TERMINAL / BASELINE / harness-error / stale / dirty）/ 日志路径 |
+| `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写或 unified diff 补丁，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（`{path,find,replace}` 或 `{patch|patchFile}`）, `patch?`（单条 diff/补丁文件路径）, `combine?`, `paths[]`（revert，仅实现文件）, `invariants?`, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 不变量锚点 / 恢复校验 |
+| `battle_merge` | 梯队合流 + 逐批验收；integration 模式先集成验证再 FF 主分支 | `batches[]?`, `integration?`, `union_cmd?`, `union_invariants?`, `union_label?` | 每批 merge commit / union 证据 / 失败点 |
+| `battle_report` | 生成 `docs(status)` 战报 | `accepted_debt[]?`, `repo?`, `write?` | 压缩战报 markdown（§2.1 口径 / §3.1 变异锚点 / §5.1 挂账债务） |
 | `battle_invalidate` | 作废不可信证据（保留记录，排除计数） | `evidence_id`, `reason`, `superseded_by?` | 作废后的记录摘要 |
 | `battle_release` | 释放 inactive 团队成员的运行时（roster 名额不回收） | `member?`, `campaign?` | 释放清单 + 平台限制说明 |
 | `battle_audit` | 零信任机械审计 | `repo?` | PASS/REJECT + 阻断项 |
@@ -290,6 +290,24 @@ battle_audit(campaign="20261110151719-745f")
   原始记录与日志保留可追溯，但从 PASS/击杀/缺口/审计计数中排除。
 - **批次执行环境**：批次可声明 `shell` / `env` / `command_prefix`，探针、验收、变异自动套用；
   台账同时记录 `baseCmd`（原始命令）与 `cmd`（生效命令），审计不做易错的字符串拼接匹配。
+
+### 终态对账与战报口径（fail-closed）
+
+真实战役暴露的口径问题：红基线（expect_exit≠0）在展示层混成 PASS、历史 FAIL 与 merged 共存、
+战报只报变异数量、审计 PASS 却仍有挂账债务。现在固化：
+
+- **TERMINAL / BASELINE / SUPERSEDED**：探针分三态。终态 = `expect_exit=0` 且同 batch+label 的最后一条；
+  红基线（`expect_exit≠0` 或显式 `baseline:true`）只证明“期望失败确实发生”，单独计数、不进终态分母；
+  更早的同 label 记录标 SUPERSEDED。战报 §2.1 固定解释口径。
+- **终态对账**：审计按 batch+label 取最后一条，最新不是 PASS → `STALE_PROBE` 阻断（历史 FAIL 必须被
+  同 label 的绿证据覆盖；靠换 label 掩盖不再可行）。
+- **变异语义锚点**：`battle_mutation(invariants:[...])` 记录不变量；战报 §3.1 自动生成
+  「变异点 → 变红用例 → 不变量 id」表，不再只报数量。
+- **挂账债务槽位**：`battle_report(accepted_debt:[...])` 写入战报 §5.1（与 §5 机械缺口分开）；
+  审计 PASS 时仍会以 `ACCEPTED_DEBT` warning 提醒盲态指挥官「PASS ≠ 无债」。
+- **封版漂移**：封版后基线分支继续前进时，审计给 `POST_SEAL_DRIFT` warning（封版证据不再对应当前 HEAD）。
+- **集成合流**：`battle_merge(integration:true, union_cmd:"...")` 在独立集成 worktree 里按序合流 +
+  逐批验收 + union 全量，全部通过后才 `--ff-only` 主分支；失败时主分支保持原状，避免“先合 main 再补全量”的裸奔窗口。
 
 变异检查按变更形态分两种策略（`strategy: auto` 自动判定）：
 
@@ -351,6 +369,8 @@ dsh-battle-tiers/
   三种入口击杀并恢复；存活补丁判 weak test；非法补丁与越界路径 fail-closed 且工作区不变；replace+patch 混合 trial）。
 - **宽容参数解析**：`node test/lenient-params.mjs` → **ALL PASS**（数组/对象参数接受 JSON 字符串，
   `mutations` / `batches` / `invariants` / `env` 均可解析；非法字符串与错误类型 fail-closed）。
+- **终态对账 / 集成合流**：`node test/terminal-recon.mjs` → **ALL PASS**（红基线与终态分列、同 label FAIL→PASS 覆盖、
+  最新 FAIL 触发 STALE_PROBE、变异语义锚点、挂账债务 warning、integration+union 合流、封版漂移告警）。
 - **同仓库多战役并行**：`node test/multi-campaign.mjs` → **ALL PASS**（两战役独立分支/worktree/证据，
   按 campaign 寻址互不劫持 current，各自 merge/report/audit/seal 均 PASS）。
 - **证据质量**：`node test/evidence-quality.mjs` → **ALL PASS**（127/not recognized/banner-only 判

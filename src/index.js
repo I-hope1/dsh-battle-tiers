@@ -530,6 +530,7 @@ export function apply(ctx, config) {
         description: '额外环境变量（覆盖批次 env）；也接受 JSON 字符串',
       },
       fresh: { type: 'boolean', description: '声明本次是新执行（禁用缓存命中启发式）；用于明确知道结果确实来自本次运行' },
+      baseline: { type: 'boolean', description: '红基线：只证明“期望失败确实发生”，不计入终态通过率（expect_exit≠0 自动视为 baseline）' },
       note: { type: 'string', description: '证据备注（写进台账与日志，便于审计复现）' },
       campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       repo: { type: 'string' },
@@ -549,6 +550,7 @@ export function apply(ctx, config) {
         shell: args.shell ?? (shell || undefined),
         env: asJsonShape(args.env, 'env', 'object'),
         fresh: args.fresh === true,
+        baseline: args.baseline === true,
         note: args.note,
         signal: exec.signal,
       })
@@ -582,6 +584,13 @@ export function apply(ctx, config) {
         description: 'logic 变异列表（每个元素是一个独立 trial）：确定性改写 {path,find,replace} 或 unified diff 补丁 {patch 文本 / patch 文件路径 / patchFile}；也接受 JSON 字符串',
       },
       patch: { type: 'string', description: '单条补丁变异（unified diff 文本或 worktree 内 .patch 文件路径）；多 trial 请用 mutations[]' },
+      invariants: {
+        oneOf: [
+          { type: 'array', items: { type: 'string' } },
+          { type: 'string', description: 'JSON 数组字符串（兼容模型把数组字符串化）' },
+        ],
+        description: '本次变异覆盖的不变量 id（写进战报语义锚点：变异点 → 变红用例 → 不变量）；也接受 JSON 字符串',
+      },
       paths: {
         oneOf: [
           { type: 'array', items: { type: 'string' } },
@@ -614,6 +623,7 @@ export function apply(ctx, config) {
         strategy: args.strategy,
         mutations: asJsonShape(args.mutations, 'mutations'),
         patch: args.patch,
+        invariants: asJsonShape(args.invariants, 'invariants'),
         paths: asJsonShape(args.paths, 'paths'),
         baseCommit: args.base_commit,
         combine: args.combine === true,
@@ -630,7 +640,7 @@ export function apply(ctx, config) {
   // ── 7. 梯队合流 ──────────────────────────────────────────────
   register({
     name: 'battle_merge',
-    description: '【副指挥官】梯队合流：要求主工作树在基线分支且工作区干净，按顺序 merge --no-ff 批次分支，每次合流后跑该批验收并记录证据；冲突或验收失败即停止。',
+    description: '【副指挥官】梯队合流：要求主工作树在基线分支且工作区干净，按顺序 merge --no-ff 批次分支并逐批验收；integration=true 时先在独立集成 worktree 里合流 + 逐批验收 + union 全量，全部通过后主分支 --ff-only 到集成 HEAD（主分支在验证前不动）；冲突/验收/union 失败即停止。',
     parameters: {
       batches: {
         oneOf: [
@@ -640,13 +650,28 @@ export function apply(ctx, config) {
         description: '合流顺序；也接受 JSON 字符串',
       },
       campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
+      integration: { type: 'boolean', description: '集成工作树模式：先在独立 worktree 合流 + 验收 + union 全量，全部通过后主分支 --ff-only（推荐多批次合流）' },
+      union_cmd: { type: 'string', description: 'integration 模式下的 union 全量门禁命令（在集成树里跑一次，覆盖所有批次）' },
+      union_invariants: {
+        oneOf: [
+          { type: 'array', items: { type: 'string' } },
+          { type: 'string', description: 'JSON 数组字符串' },
+        ],
+        description: 'union 全量证据覆盖的不变量 id；也接受 JSON 字符串',
+      },
+      union_label: { type: 'string', description: 'union 证据标签，默认 integration-union-full' },
       repo: { type: 'string' },
     },
     output: textOutput,
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
       const campaign = load(repo, args.campaign)
-      const results = await core.mergeTrain(repo, campaign, asJsonShape(args.batches, 'batches'))
+      const results = await core.mergeTrain(repo, campaign, asJsonShape(args.batches, 'batches'), {
+        integration: args.integration === true,
+        unionCmd: args.union_cmd,
+        unionInvariants: asJsonShape(args.union_invariants, 'union_invariants'),
+        unionLabel: args.union_label,
+      })
       const lines = ['## 合流结果']
       for (const item of results) {
         lines.push(item.ok
@@ -654,7 +679,7 @@ export function apply(ctx, config) {
           : `- ${item.batchId}: ✗ ${item.stage}${item.commit ? ` @ ${item.commit}` : ''}${item.error ? ` — ${item.error}` : ''}${item.failedEvidence ? ` · 失败证据 ${item.failedEvidence}` : ''}`)
       }
       const failed = results.find((item) => !item.ok)
-      lines.push('', failed ? '合流已停止：先处理失败批次，再继续 battle_merge（可指定剩余批次）。' : '全部批次已合流；请 battle_report 生成战报。')
+      lines.push('', failed ? '合流已停止：主分支保持原状；先处理失败批次/验收/union，再重试。' : '全部批次已合流（集成模式已 fast-forward 到基线）；请 battle_report 生成战报。')
       return lines.join('\n')
     },
   })
@@ -665,6 +690,13 @@ export function apply(ctx, config) {
     description: '【副指挥官】汇总战役与证据台账，生成 docs(status)/BATTLE-*-ANALYSIS.md 高信噪比战报（摘要/退出码/哈希/缺口）并返回压缩文本。主指挥官读它，不读源码。',
     parameters: {
       campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
+      accepted_debt: {
+        oneOf: [
+          { type: 'array', items: { type: 'string' } },
+          { type: 'string', description: 'JSON 数组字符串（兼容模型把数组字符串化）' },
+        ],
+        description: '已接受局限 / 挂账债务（追加到战报 §5.1，与机械缺口分开；审计 PASS 也会以 ACCEPTED_DEBT 提醒）',
+      },
       repo: { type: 'string' },
       write: { type: 'boolean', description: '是否落盘，默认 true' },
     },
@@ -672,6 +704,14 @@ export function apply(ctx, config) {
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
       const campaign = load(repo, args.campaign)
+      const debts = asJsonShape(args.accepted_debt, 'accepted_debt') ?? []
+      if (debts.length > 0) {
+        campaign.acceptedDebts = Array.isArray(campaign.acceptedDebts) ? campaign.acceptedDebts : []
+        for (const debt of debts.map((item) => String(item ?? '').trim()).filter(Boolean)) {
+          if (!campaign.acceptedDebts.includes(debt)) campaign.acceptedDebts.push(debt)
+        }
+        await core.saveCampaign(repo, campaign)
+      }
       const report = await core.reportCampaign(repo, campaign, { write: args.write !== false })
       logger('info', `report ${campaign.id}: ${report.gaps.length} gaps`)
       return `战报路径: ${report.reportPath ?? '(未落盘)'}\n\n${report.markdown}`

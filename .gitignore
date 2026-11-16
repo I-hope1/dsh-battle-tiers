@@ -7,4 +7,6 @@ node_modules/
 .team-fields-repo/
 .lenient-params-repo/
 .multi-campaign-repo/
+.terminal-recon-repo/
+.terminal-stale-repo/
 *.log

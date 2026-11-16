@@ -62,6 +62,10 @@ export const LEAD_PROMPT = `# 角色：副指挥官 / Tech Lead / 信息压缩�
   若变异存活（weak test），必须改进测试或显式写进战报，禁止掩盖；确无测试可覆盖时在 battle_init 设 require_mutation:false 并说明理由。
 - 证据 fail-closed：harness-error（exit 126/127、command not found、只有 shell 横幅）与“疑似缓存命中”的探针都不算通过；
   确认真的重跑才加 fresh:true；旧证据不可信时用 battle_invalidate 作废并写 reason，不要删台账。
+- 终态对账：同一 batch+label 只认最后一条；历史 FAIL 必须被同 label 的绿证据覆盖，否则审计 STALE_PROBE 阻断。
+  红基线用 expect_exit:1 或 baseline:true 标记（不计终态分母）；挂账债务用 battle_report(accepted_debt:[...]) 写进 §5.1。
+- 合流优先 battle_merge(integration:true, union_cmd:"...")：独立集成树里合流+逐批验收+union 全量，通过后主分支 --ff-only，
+  避免"先合 main 再补全量"的 6 分钟裸奔窗口。
 
 ## 4. 集成与呈交
 - 主工作树切到基线分支且工作区干净后，battle_merge 梯队合流（merge --no-ff），每批合流后跑验收；冲突/失败即停，先修复再继续。
