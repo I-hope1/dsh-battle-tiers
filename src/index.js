@@ -650,7 +650,7 @@ export function apply(ctx, config) {
   // ── 7. 梯队合流 ──────────────────────────────────────────────
   register({
     name: 'battle_merge',
-    description: '【副指挥官】梯队合流：要求主工作树在基线分支且工作区干净，按顺序 merge --no-ff 批次分支并逐批验收；integration=true 时先在独立集成 worktree 里合流 + 逐批验收 + union 全量，全部通过后主分支 --ff-only 到集成 HEAD（主分支在验证前不动）；冲突/验收/union 失败即停止。',
+    description: '【副指挥官】梯队合流：直接模式要求主工作树在基线分支且干净，按顺序 merge --no-ff 并逐批验收；integration=true 时在独立集成 worktree 里合流 + 逐批验收 + union 全量，通过后更新基线分支（主工作树不在基线分支也可以：在主工作树则 FF、在别的 worktree 则那边 FF、未 checkout 则 CAS update-ref），主工作树本身不切换；失败即停止。',
     parameters: {
       batches: {
         oneOf: [
@@ -685,12 +685,15 @@ export function apply(ctx, config) {
       })
       const lines = ['## 合流结果']
       for (const item of results) {
+        const label = item.batchId === 'target'
+          ? `合并目标 ${item.target ?? campaign.baseBranch}`
+          : item.batchId === 'union' ? 'union 集成门禁' : item.batchId
         lines.push(item.ok
-          ? `- ${item.batchId}: ✓ merge 完成 (${item.commit})`
-          : `- ${item.batchId}: ✗ ${item.stage}${item.commit ? ` @ ${item.commit}` : ''}${item.error ? ` — ${item.error}` : ''}${item.failedEvidence ? ` · 失败证据 ${item.failedEvidence}` : ''}`)
+          ? `- ${label}: ✓ ${item.stage ?? 'merge'} (${item.commit})${item.method ? ` · ${item.method}` : ''}${item.unionEvidence ? ` · union 证据 ${item.unionEvidence}` : ''}`
+          : `- ${label}: ✗ ${item.stage}${item.commit ? ` @ ${item.commit}` : ''}${item.error ? ` — ${item.error}` : ''}${item.failedEvidence ? ` · 失败证据 ${item.failedEvidence}` : ''}`)
       }
       const failed = results.find((item) => !item.ok)
-      lines.push('', failed ? '合流已停止：主分支保持原状；先处理失败批次/验收/union，再重试。' : '全部批次已合流（集成模式已 fast-forward 到基线）；请 battle_report 生成战报。')
+      lines.push('', failed ? '合流已停止：主分支/基线分支保持原状；先处理失败批次/验收/union，再重试。' : '全部批次已合流；integration 模式只更新基线分支，主工作树未被切换。请 battle_report 生成战报。')
       return lines.join('\n')
     },
   })

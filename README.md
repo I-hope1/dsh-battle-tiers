@@ -236,7 +236,7 @@ battle_audit(campaign="20261110151719-745f")
 | `battle_dispatch` | 建 worktree + 分支 + BRIEF；spawn 时拉起 **durable Team 成员**（无 Team 服务回退子代理），并自动建共享任务 | `batch`/`batches[]`, `spawn=true`, `mode?(auto/team/subagent)`, `base?` | 分支/worktree/成员名/任务 id |
 | `battle_probe` | 运行探针、记账 | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `baseline?`, `timeout_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（TERMINAL / BASELINE / harness-error / stale / dirty）/ 日志路径 |
 | `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写或 unified diff 补丁，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（`{path,find,replace}` 或 `{patch|patchFile}`）, `patch?`（单条 diff/补丁文件路径）, `combine?`, `paths[]`（revert，仅实现文件）, `invariants?`, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 不变量锚点 / 恢复校验 |
-| `battle_merge` | 梯队合流 + 逐批验收；integration 模式先集成验证再 FF 主分支 | `batches[]?`, `integration?`, `union_cmd?`, `union_invariants?`, `union_label?` | 每批 merge commit / union 证据 / 失败点 |
+| `battle_merge` | 梯队合流 + 逐批验收；integration 模式先集成验证再更新基线分支（不要求主工作树切分支） | `batches[]?`, `integration?`, `union_cmd?`, `union_invariants?`, `union_label?` | 每批 merge commit / union 证据 / 失败点 |
 | `battle_report` | 生成 `docs(status)` 战报 | `accepted_debt[]?`, `repo?`, `write?` | 压缩战报 markdown（§2.1 口径 / §3.1 变异锚点 / §5.1 挂账债务） |
 | `battle_invalidate` | 作废不可信证据（保留记录，排除计数） | `evidence_id`, `reason`, `superseded_by?` | 作废后的记录摘要 |
 | `battle_release` | 释放 inactive 团队成员的运行时（roster 名额不回收） | `member?`, `campaign?` | 释放清单 + 平台限制说明 |
@@ -310,7 +310,10 @@ battle_audit(campaign="20261110151719-745f")
   审计 PASS 时仍会以 `ACCEPTED_DEBT` warning 提醒盲态指挥官「PASS ≠ 无债」。
 - **封版漂移**：封版后基线分支继续前进时，审计给 `POST_SEAL_DRIFT` warning（封版证据不再对应当前 HEAD）。
 - **集成合流**：`battle_merge(integration:true, union_cmd:"...")` 在独立集成 worktree 里按序合流 +
-  逐批验收 + union 全量，全部通过后才 `--ff-only` 主分支；失败时主分支保持原状，避免“先合 main 再补全量”的裸奔窗口。
+  逐批验收 + union 全量，全部通过后才更新 **基线分支**（`campaign.baseBranch`）：
+  主工作树就在基线分支 → `merge --ff-only`；主工作树在 main、基线是 `feat/x` → 在对应 worktree FF
+  或 CAS `update-ref`，**主工作树不切换**；失败时基线分支保持原状，避免“先合 main 再补全量”的裸奔窗口。
+  直接模式（无 `integration`）仍要求主工作树在基线分支。
 
 ### 并发安全与机械门禁（0.8.0）
 

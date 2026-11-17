@@ -15,12 +15,12 @@
 
 ## 1. 安装（推荐：DSH 内 install_bundle）
 
-把 `dsh-battle-tiers-0.8.0.tgz` 放到本机任意路径，然后：
+把 `dsh-battle-tiers-0.8.1.tgz` 放到本机任意路径，然后：
 
 ```text
 plugin_manager(
   action = "install_bundle",
-  target = "<绝对路径>/dsh-battle-tiers-0.8.0.tgz"
+  target = "<绝对路径>/dsh-battle-tiers-0.8.1.tgz"
 )
 ```
 
@@ -31,7 +31,7 @@ plugin_manager(
 
 ```bash
 # 1) 装进 web profile（pnpm add）
-dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.8.0.tgz"
+dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.8.1.tgz"
 
 # 2) 选中组合包：编辑 ~/.dsh/profiles/web/package.json
 #    在 dsh.profile.bundles 数组里加入 "@dsh-external/dsh-battle-tiers"
@@ -46,7 +46,7 @@ dsh web
 
 ```bash
 mkdir -p ~/dsh-plugins
-tar -xzf dsh-battle-tiers-0.8.0.tgz -C ~/dsh-plugins
+tar -xzf dsh-battle-tiers-0.8.1.tgz -C ~/dsh-plugins
 # 解压得到 ~/dsh-plugins/package/
 ```
 
@@ -137,7 +137,7 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
 ## 8. 文件清单
 
 ```text
-dsh-battle-tiers-0.8.0.tgz   # 本安装包（npm tarball）
+dsh-battle-tiers-0.8.1.tgz   # 本安装包（npm tarball）
 INSTALL.md                   # 本文件
 SHA256SUMS                   # 校验和
 ```
