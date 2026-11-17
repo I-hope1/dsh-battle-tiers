@@ -15,12 +15,12 @@
 
 ## 1. 安装（推荐：DSH 内 install_bundle）
 
-把 `dsh-battle-tiers-0.7.1.tgz` 放到本机任意路径，然后：
+把 `dsh-battle-tiers-0.8.0.tgz` 放到本机任意路径，然后：
 
 ```text
 plugin_manager(
   action = "install_bundle",
-  target = "<绝对路径>/dsh-battle-tiers-0.7.1.tgz"
+  target = "<绝对路径>/dsh-battle-tiers-0.8.0.tgz"
 )
 ```
 
@@ -31,7 +31,7 @@ plugin_manager(
 
 ```bash
 # 1) 装进 web profile（pnpm add）
-dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.7.1.tgz"
+dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.8.0.tgz"
 
 # 2) 选中组合包：编辑 ~/.dsh/profiles/web/package.json
 #    在 dsh.profile.bundles 数组里加入 "@dsh-external/dsh-battle-tiers"
@@ -46,7 +46,7 @@ dsh web
 
 ```bash
 mkdir -p ~/dsh-plugins
-tar -xzf dsh-battle-tiers-0.7.1.tgz -C ~/dsh-plugins
+tar -xzf dsh-battle-tiers-0.8.0.tgz -C ~/dsh-plugins
 # 解压得到 ~/dsh-plugins/package/
 ```
 
@@ -125,6 +125,10 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
   长期项目按战役开新会话，或在 profile 里调大 `@deepseek-ai/dsh-experimental-agent-team` 的 `maxMembers`。
 - teammate 继承派发者的工具组合（Agent Team 不支持 per-child 预设），所以批次执行者会拿到
   副指挥官的工具集；派发提示词已写死“只做本批次、不派发、不合流”。
+- **worker 物理门禁是 best-effort**：cwd 在 `.battle/worktrees/` 内会拒绝 lead 工具；但 Agent Team 的
+  teammate 继承 lead 的 cwd（主仓库），这只覆盖 subagent 模式，Team 模式仍靠提示词与共享任务约束。
+- **PR 流程**：当前 `battle_merge` 面向本地基线合流；GitHub PR 流程（集成分支 + 远端 CI + 主干干净）
+  尚未内置 `pr_mode`，需要人工在集成分支上 push/开 PR。
 - 所有 `battle_*` 工具只在 Host 侧注册：没有 UI 面板；Web 的「智能体团队」面板可看成员与共享任务。
 - 同一战役内的并发写没有跨进程锁（由 lead 串行化）；不同战役/仓库互不影响。
 - 探针环境：Windows 默认 cmd；需要 bash 语义时在 `battle_init` 批次里设 `shell:"bash"`，
@@ -133,7 +137,7 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
 ## 8. 文件清单
 
 ```text
-dsh-battle-tiers-0.7.1.tgz   # 本安装包（npm tarball）
+dsh-battle-tiers-0.8.0.tgz   # 本安装包（npm tarball）
 INSTALL.md                   # 本文件
 SHA256SUMS                   # 校验和
 ```

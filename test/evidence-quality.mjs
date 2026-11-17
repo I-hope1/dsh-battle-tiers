@@ -12,12 +12,14 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as core from '../src/core.js'
 
 const ROOT = join(process.cwd(), '.evidence-quality-repo')
 const run = (cwd, cmd, args) => execFileSync(cmd, args, { cwd, encoding: 'utf8' })
 const git = (cwd, ...args) => run(cwd, 'git', args)
+rmSync(join(tmpdir(), 'dsh-battle-evidence-quality-stale-marker'), { force: true })
 
 if (existsSync(ROOT)) rmSync(ROOT, { recursive: true, force: true })
 mkdirSync(ROOT, { recursive: true })
@@ -85,12 +87,16 @@ writeFileSync(join(worktree, 'test', 'new.test.js'),
   "import assert from 'node:assert/strict'\nimport { add } from '../src/new/add.js'\nassert.equal(add(2, 3), 5)\nconsole.log('new tests passed')\n")
 writeFileSync(join(worktree, 'make.js'), [
   "import { existsSync, writeFileSync } from 'node:fs'",
-  "const marker = '.cache-marker'",
+  "import { tmpdir } from 'node:os'",
+  "import { join } from 'node:path'",
+  "const marker = join(tmpdir(), 'dsh-battle-evidence-quality-stale-marker')",
   'const first = !existsSync(marker)',
   "if (first) { writeFileSync(marker, '1'); const until = Date.now() + 2000; while (Date.now() < until) { /* busy wait */ } }",
   "console.log('build ok')",
   '',
 ].join('\n'))
+
+writeFileSync(join(worktree, 'make-cache.js'), "console.log('> Task :test UP-TO-DATE')\n")
 
 // 批次级 shell/env/command_prefix 自动套用；基础命令与生效命令分开记录
 const envProbe = await core.runProbe(ROOT, campaign, {
@@ -140,7 +146,14 @@ const build3 = await core.runProbe(ROOT, campaign, {
 assert.equal(build3.record.pass, true, 'fresh:true 显式声明新执行应计 PASS')
 assert.equal(build3.record.staleSuspected, false)
 assert.equal(build3.record.fresh, true)
-console.log('✓ 缓存命中 → 不计 PASS；fresh:true 覆盖')
+assert.equal(typeof build3.record.worktreeHash, 'string')
+
+// 输出含 Gradle UP-TO-DATE/FROM-CACHE：worktree 未变时直接标缓存命中
+const cache1 = await core.runProbe(ROOT, campaign, { cmd: 'node make-cache.js', batch: 'A', label: 'cache-marker-1' })
+assert.equal(cache1.record.cacheMarker, true)
+const cache2 = await core.runProbe(ROOT, campaign, { cmd: 'node make-cache.js', batch: 'A', label: 'cache-marker-2' })
+assert.equal(cache2.record.staleSuspected, true, JSON.stringify(cache2.record))
+console.log('✓ 缓存命中 → 不计 PASS；fresh:true 覆盖；UP-TO-DATE/FROM-CACHE 标记判缓存')
 
 // ── 4. 编码告警 ─────────────────────────────────────────────
 const encoding = await core.runProbe(ROOT, campaign, {

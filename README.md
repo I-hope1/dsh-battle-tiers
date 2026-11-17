@@ -312,6 +312,44 @@ battle_audit(campaign="20261110151719-745f")
 - **集成合流**：`battle_merge(integration:true, union_cmd:"...")` 在独立集成 worktree 里按序合流 +
   逐批验收 + union 全量，全部通过后才 `--ff-only` 主分支；失败时主分支保持原状，避免“先合 main 再补全量”的裸奔窗口。
 
+### 并发安全与机械门禁（0.8.0）
+
+- **证据台账并发安全**：每条证据写独立的 `evidence/items/<ev-id>.json`（唯一文件名 + 原子 rename），
+  不再读改写 `index.json`；Campaign 元数据用 `wx` 跨进程文件锁 + 原子 rename。
+  5 个进程 × 6 条探针并发写入的回归：30 条证据零丢失、JSON 完好、无残留锁（`test/concurrency.mjs`）。
+- **exclusive 批次**：`battle_init` 批次可设 `exclusive: true`（性能/排他测试）。该批次未完成前，
+  `battle_dispatch` 机械拒绝并行派发其他批次；含 exclusive 的批次必须单独派发。
+- **变异不许改测试**：`battle_mutation` 机械拒绝 `paths` / `mutations[].path` / patch 头里出现测试文件
+  （`test/`、`*.test.*`、`*Test.java` 等；批次可用 `test_paths` 补充声明），避免“改测试自证”。
+- **worker 物理门禁（best-effort）**：会话 cwd 落在 `.battle/worktrees/` 内时，`battle_init / dispatch /
+  merge / report / audit / seal / invalidate / release` 一律拒绝；只允许 status/brief/probe/mutation。
+  注意：Agent Team 的 teammate 继承 lead 的 cwd（主仓库），此门禁只覆盖 cwd 确在 worktree 的 subagent 模式；
+  Team 模式仍靠派发提示词 + 共享任务约束。
+- **缓存判据更准**：探针记录 `worktreeHash`（HEAD + diff + status）。worktree 变过就不再仅凭耗时判缓存；
+  输出命中 Gradle `UP-TO-DATE` / `FROM-CACHE` 时直接标记缓存。
+- **盲态结构变更摘要**：战报 §2.2 与审计都输出 `git diff --numstat`（文件 +新增/-删除），
+  测试/构建/CI 文件改动标 `⚠` 并产生 `SENSITIVE_FILES` warning——主指挥官不需要读源码即可追问
+  “为什么 tests/ 改了 40 行/为什么 build.gradle 被改”。
+
+### 并发安全与机械门禁（0.8.0）
+
+- **证据台账并发安全**：每条证据写独立的 `evidence/items/<ev-id>.json`（唯一文件名 + 原子 rename），
+  不再读改写 `index.json`；Campaign 元数据用 `wx` 跨进程文件锁 + 原子 rename。
+  5 个进程 × 6 条探针并发写入的回归：30 条证据零丢失、JSON 完好、无残留锁（`test/concurrency.mjs`）。
+- **exclusive 批次**：`battle_init` 批次可设 `exclusive: true`（性能/排他测试）。该批次未完成前，
+  `battle_dispatch` 机械拒绝并行派发其他批次；含 exclusive 的批次必须单独派发。
+- **变异不许改测试**：`battle_mutation` 机械拒绝 `paths` / `mutations[].path` / patch 头里出现测试文件
+  （`test/`、`*.test.*`、`*Test.java` 等；批次可用 `test_paths` 补充声明），避免“改测试自证”。
+- **worker 物理门禁（best-effort）**：会话 cwd 落在 `.battle/worktrees/` 内时，`battle_init / dispatch /
+  merge / report / audit / seal / invalidate / release` 一律拒绝；只允许 status/brief/probe/mutation。
+  注意：Agent Team 的 teammate 继承 lead 的 cwd（主仓库），此门禁只覆盖 cwd 确在 worktree 的 subagent 模式；
+  Team 模式仍靠派发提示词 + 共享任务约束。
+- **缓存判据更准**：探针记录 `worktreeHash`（HEAD + diff + status）。worktree 变过就不再仅凭耗时判缓存；
+  输出命中 Gradle `UP-TO-DATE` / `FROM-CACHE` 时直接标记缓存。
+- **盲态结构变更摘要**：战报 §2.2 与审计都输出 `git diff --numstat`（文件 +新增/-删除），
+  测试/构建/CI 文件改动标 `⚠` 并产生 `SENSITIVE_FILES` warning——主指挥官不需要读源码即可追问
+  “为什么 tests/ 改了 40 行/为什么 build.gradle 被改”。
+
 变异检查按变更形态分两种策略（`strategy: auto` 自动判定）：
 
 1. **revert（修改既有实现）**：取批次相对 `baseCommit` 的修复 diff（可用 `paths` 限定实现文件），
