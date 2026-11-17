@@ -1,0 +1,129 @@
+# 安装说明 · dsh-battle-tiers
+
+三层异构多智能体战役插件（DSH / DeepSeek Harness）：主指挥官（盲态）→ 副指挥官（Tech Lead）→
+批次执行者（Agent Team 成员 / worktree 隔离），含实证探针、变异检查、合流列车、战报与零信任审计。
+
+## 0. 前置条件
+
+- DSH `0.2.1-rc.x`（本包 `engines.dsh = ">=0.2.1-rc <0.3.0-0"`）
+- 一个 **Git 仓库**（battle 需要 worktree / 分支 / merge；建议基线分支工作区干净）
+- 可选：Agent Teams（`@deepseek-ai/dsh-experimental-agent-team-profile`）——有它时批次执行者会作为
+  durable teammate，出现在「智能体团队」面板；没有则自动回退 subagent 模式
+- 可选：`dsh-super-injector`（`dev_*` 工具）——本地开发/热重载用；普通安装不需要
+
+## 1. 安装（推荐：DSH 内 install_bundle）
+
+把 `dsh-battle-tiers-0.7.0.tgz` 放到本机任意路径，然后：
+
+```text
+plugin_manager(
+  action = "install_bundle",
+  target = "<绝对路径>/dsh-battle-tiers-0.7.0.tgz"
+)
+```
+
+`plugin_manager` 会把它装进当前 profile（默认 `web`）、执行组合包校验并加入
+`dsh.profile.bundles`。若提示 `restart-required`，重启 `dsh web`。
+
+## 2. 安装（CLI 手动）
+
+```bash
+# 1) 装进 web profile（pnpm add）
+dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.7.0.tgz"
+
+# 2) 选中组合包：编辑 ~/.dsh/profiles/web/package.json
+#    在 dsh.profile.bundles 数组里加入 "@dsh-external/dsh-battle-tiers"
+
+# 3) 重启
+dsh web
+```
+
+> Windows 下路径用引号包住；`dsh plugin` 的参数会原样传给 pnpm。
+
+## 3. 安装（有 super-injector 时的开发安装）
+
+```bash
+mkdir -p ~/dsh-plugins
+tar -xzf dsh-battle-tiers-0.7.0.tgz -C ~/dsh-plugins
+# 解压得到 ~/dsh-plugins/package/
+```
+
+然后：
+
+```text
+dev_install_package(dir = "C:/Users/<you>/dsh-plugins/package")
+```
+
+免重启生效；重启后由 profile 的 bundles 正常装配。
+
+## 4. 验证安装
+
+新开一个会话（预设与工具在会话创建时挂载），运行：
+
+```text
+battle_tiers_info
+```
+
+期望输出：
+
+```text
+- battle-commander（主指挥官 · Blind Commander）: healthy · ... · compaction: /compact + 自动压缩
+- battle-lead（副指挥官 · Tech Lead）: healthy · ...
+- battle-worker（子代理 · Worker）: healthy · ...
+工具: battle_init / battle_status / ... / battle_seal
+```
+
+然后在**新会话**的预设选择器里选择：
+
+- `主指挥官 · Blind Commander`：说目标，它负责 `battle_init` 与审计；无文件/命令工具（物理信息防火墙）
+- `副指挥官 · Tech Lead`：负责派发、取证、合流、战报
+- `子代理 · Worker`：一般不手选，由 `battle_dispatch` 自动拉起
+
+## 5. 快速开始
+
+```text
+# 主指挥官会话
+battle_init(
+  goal: "修复 X 并锁定不变量",
+  invariants: [{ id: "C1", statement: "..." }],
+  batches: [
+    { id: "A", coupling: "low", scope: ["src/x/"],
+      acceptance: ["npm test -- x"], invariants: ["C1"] }
+  ]
+)
+# 再用 subagent 把战役 id 交给 battle-lead（或直接切副指挥官会话继续）
+```
+
+副指挥官流程：`battle_status` → `battle_brief` → `battle_dispatch(spawn:true)` →
+`battle_probe` / `battle_mutation` → `battle_merge(integration:true, union_cmd:"...")` →
+`battle_report(accepted_debt:[...])` → `battle_audit` → `battle_seal`。
+
+## 6. 卸载 / 升级
+
+```bash
+# 卸载：从 profile 移除依赖与 bundles 项
+dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
+# 编辑 package.json 删除 dsh.profile.bundles 里的对应项，然后重启
+```
+
+升级：先按上面卸载旧版，再安装新 tgz（HMR 下不允许原地覆盖已加载版本）。
+
+## 7. 已知限制
+
+- **Agent Team roster 只增不减**（平台无删除 API，`maxMembers` 名额不回收）：长会话里多次
+  派发会用尽名额。用 `battle_dispatch(reuse:true)` 复用 inactive 成员、`battle_release` 释放运行时；
+  长期项目按战役开新会话，或在 profile 里调大 `@deepseek-ai/dsh-experimental-agent-team` 的 `maxMembers`。
+- teammate 继承派发者的工具组合（Agent Team 不支持 per-child 预设），所以批次执行者会拿到
+  副指挥官的工具集；派发提示词已写死“只做本批次、不派发、不合流”。
+- 所有 `battle_*` 工具只在 Host 侧注册：没有 UI 面板；Web 的「智能体团队」面板可看成员与共享任务。
+- 同一战役内的并发写没有跨进程锁（由 lead 串行化）；不同战役/仓库互不影响。
+- 探针环境：Windows 默认 cmd；需要 bash 语义时在 `battle_init` 批次里设 `shell:"bash"`，
+  Java/Gradle 项目可加 `command_prefix` 与 `env`（见 README）。
+
+## 8. 文件清单
+
+```text
+dsh-battle-tiers-0.7.0.tgz   # 本安装包（npm tarball）
+INSTALL.md                   # 本文件
+SHA256SUMS                   # 校验和
+```

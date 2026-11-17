@@ -1,4 +1,7 @@
 node_modules/
+dist/
+.pack-test/
+.pack-install-test/
 .e2e-repo/
 .regression-repo/
 .mutation-additive-repo/
