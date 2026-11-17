@@ -134,7 +134,7 @@ Host 平面把这些行置为 disabled，由预设自己拥有，因此漏挂就
 
 ## 2. 安装与注入
 
-> 分享/离线安装：使用 `dist/dsh-battle-tiers-0.7.0.tgz`（或 `dist/dsh-battle-tiers-0.7.0-share.zip`），
+> 分享/离线安装：使用 `dist/dsh-battle-tiers-0.7.1.tgz`（或 `dist/dsh-battle-tiers-0.7.1-share.zip`），
 > 收件人按 [INSTALL.md](INSTALL.md) 安装；无需发布到 npm。
 
 两种装配方式（当前环境两者都已生效）：

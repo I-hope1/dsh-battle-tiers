@@ -5,7 +5,9 @@
 
 ## 0. 前置条件
 
-- DSH `0.2.1-rc.x`（本包 `engines.dsh = ">=0.2.1-rc <0.3.0-0"`）
+- DSH `0.2.1-rc.x` 或 `0.2.2-rc.x`（本包 `engines.dsh = ">=0.2.1-rc <0.3.0-0"`）
+- 版本兼容：0.2.2 移除了 `@deepseek-ai/dsh-tool-subagent-control/list-agents` 子路径，
+  0.7.1 起预设会按当前安装自动探测（0.2.1 挂子路径 / 0.2.2 用主入口），两个版本都能 healthy
 - 一个 **Git 仓库**（battle 需要 worktree / 分支 / merge；建议基线分支工作区干净）
 - 可选：Agent Teams（`@deepseek-ai/dsh-experimental-agent-team-profile`）——有它时批次执行者会作为
   durable teammate，出现在「智能体团队」面板；没有则自动回退 subagent 模式
@@ -13,12 +15,12 @@
 
 ## 1. 安装（推荐：DSH 内 install_bundle）
 
-把 `dsh-battle-tiers-0.7.0.tgz` 放到本机任意路径，然后：
+把 `dsh-battle-tiers-0.7.1.tgz` 放到本机任意路径，然后：
 
 ```text
 plugin_manager(
   action = "install_bundle",
-  target = "<绝对路径>/dsh-battle-tiers-0.7.0.tgz"
+  target = "<绝对路径>/dsh-battle-tiers-0.7.1.tgz"
 )
 ```
 
@@ -29,7 +31,7 @@ plugin_manager(
 
 ```bash
 # 1) 装进 web profile（pnpm add）
-dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.7.0.tgz"
+dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.7.1.tgz"
 
 # 2) 选中组合包：编辑 ~/.dsh/profiles/web/package.json
 #    在 dsh.profile.bundles 数组里加入 "@dsh-external/dsh-battle-tiers"
@@ -44,7 +46,7 @@ dsh web
 
 ```bash
 mkdir -p ~/dsh-plugins
-tar -xzf dsh-battle-tiers-0.7.0.tgz -C ~/dsh-plugins
+tar -xzf dsh-battle-tiers-0.7.1.tgz -C ~/dsh-plugins
 # 解压得到 ~/dsh-plugins/package/
 ```
 
@@ -108,6 +110,14 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
 
 升级：先按上面卸载旧版，再安装新 tgz（HMR 下不允许原地覆盖已加载版本）。
 
+## 6.5 常见问题：预设显示「加载失败 / never started」
+
+- 0.2.2 上旧版（≤0.7.0）预设会报
+  `@deepseek-ai/dsh-tool-subagent-control/list-agents: never started`——该子路径在 0.2.2 被移除。
+  安装 0.7.1+ 即可（预设按版本自适应）。
+- 修完后**重载插件或重启 `dsh web`，并新开一个会话**：预设组合在会话创建时挂载，旧会话保留旧组合。
+- 仍然失败时看 `battle_tiers_info`：healthy / BROKEN 会直接给出缺失行。
+
 ## 7. 已知限制
 
 - **Agent Team roster 只增不减**（平台无删除 API，`maxMembers` 名额不回收）：长会话里多次
@@ -123,7 +133,7 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
 ## 8. 文件清单
 
 ```text
-dsh-battle-tiers-0.7.0.tgz   # 本安装包（npm tarball）
+dsh-battle-tiers-0.7.1.tgz   # 本安装包（npm tarball）
 INSTALL.md                   # 本文件
 SHA256SUMS                   # 校验和
 ```

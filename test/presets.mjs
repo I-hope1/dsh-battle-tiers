@@ -7,7 +7,21 @@
  * 这里机械校验声明组合，防止再次漏挂或重复挂载。
  */
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 import { PRESETS } from '../src/prompts.js'
+
+// DSH 0.2.2 移除了 @deepseek-ai/dsh-tool-subagent-control/list-agents 子路径；
+// 预设行必须与当前安装能力一致，否则预设会 "never started / 加载失败"。
+const requireFromHere = createRequire(fileURLToPath(import.meta.url))
+const hasListAgentsSubpath = (() => {
+  try {
+    requireFromHere.resolve('@deepseek-ai/dsh-tool-subagent-control/list-agents')
+    return true
+  } catch {
+    return false
+  }
+})()
 
 const COMPACTION_ROWS = ['compaction-basic', 'command-compact', 'tool-result-pruner']
 const REQUIRED = {
@@ -36,6 +50,13 @@ for (const preset of PRESETS) {
   const expected = REQUIRED[preset.id]
   assert.ok(expected, `未预期的预设: ${preset.id}`)
 
+  const rows = flatten(preset.plugins)
+  const hasListAgentsRow = rows.some((row) => row.name === '@deepseek-ai/dsh-tool-subagent-control/list-agents')
+  if (preset.id === 'battle-worker') {
+    assert.equal(hasListAgentsRow, false, `${preset.id}: worker 不应挂 list-agents 子路径`)
+  } else {
+    assert.equal(hasListAgentsRow, hasListAgentsSubpath, `${preset.id}: list-agents 行必须与当前 DSH 版本能力一致（0.2.2 起移除子路径）`)
+  }
   for (const id of COMPACTION_ROWS) {
     assert.ok(ids.includes(id), `${preset.id}: 缺少 compaction 行 ${id}（会话将没有 /compact）`)
   }
