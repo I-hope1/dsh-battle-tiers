@@ -241,7 +241,7 @@ battle_audit(campaign="20261110151719-745f")
 | `battle_invalidate` | 作废不可信证据（保留记录，排除计数） | `evidence_id`, `reason`, `superseded_by?` | 作废后的记录摘要 |
 | `battle_release` | 释放 inactive 团队成员的运行时（roster 名额不回收） | `member?`, `campaign?` | 释放清单 + 平台限制说明 |
 | `battle_audit` | 零信任机械审计 | `repo?` | PASS/REJECT + 阻断项 |
-| `battle_seal` | 审计通过后提交战报 + 清 worktree | `cleanup?` | commit / 清理清单 |
+| `battle_seal` | 审计通过后把战报提交到**基线分支** + 清 worktree | `cleanup?` | 目标分支 / commit / 清理清单 |
 | `battle_tiers_info` | 预设健康诊断 + 战役概览 | `repo?` | 预设 healthy/broken |
 
 所有数组/对象参数（`mutations` / `batches` / `invariants` / `paths` / `env` 等）**同时接受 JSON 字符串**：
@@ -309,8 +309,10 @@ battle_audit(campaign="20261110151719-745f")
 - **挂账债务槽位**：`battle_report(accepted_debt:[...])` 写入战报 §5.1（与 §5 机械缺口分开）；
   审计 PASS 时仍会以 `ACCEPTED_DEBT` warning 提醒盲态指挥官「PASS ≠ 无债」。
 - **封版漂移**：封版后基线分支继续前进时，审计给 `POST_SEAL_DRIFT` warning（封版证据不再对应当前 HEAD）。
+- **战报归属**：`battle_report`/`battle_seal` 始终针对 `campaign.baseBranch`；基线分支未 checkout 时先 staging，seal 时用临时 worktree 提交到该分支，主工作树保持干净。
 - **集成合流**：`battle_merge(integration:true, union_cmd:"...")` 在独立集成 worktree 里按序合流 +
   逐批验收 + union 全量，全部通过后才更新 **基线分支**（`campaign.baseBranch`）：
+  之后 `battle_report` / `battle_seal` 也把战报提交到该基线分支（主工作树停在 main 时不会往 main 写/提交）：
   主工作树就在基线分支 → `merge --ff-only`；主工作树在 main、基线是 `feat/x` → 在对应 worktree FF
   或 CAS `update-ref`，**主工作树不切换**；失败时基线分支保持原状，避免“先合 main 再补全量”的裸奔窗口。
   直接模式（无 `integration`）仍要求主工作树在基线分支。

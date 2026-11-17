@@ -853,6 +853,7 @@ export function apply(ctx, config) {
       }
       return [
         `战役 ${campaign.id} 已结案。`,
+        `- 战报提交分支: ${result.targetBranch ?? campaign.baseBranch}（${result.method ?? 'primary'}）`,
         `- docs(status) 提交: ${result.commit ?? '(无需提交)'}`,
         `- 清理 worktree: ${result.removed.length ? result.removed.join(', ') : '(无)'}`,
         ...(result.cleanupFailures?.length
