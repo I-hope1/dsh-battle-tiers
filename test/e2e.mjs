@@ -50,6 +50,7 @@ console.log('fixture repo:', repo)
 const campaign = await core.initCampaign(repo, {
   goal: '修复 add 的减法 bug，并用变异检查证明测试能击穿修复',
   invariants: [{ id: 'C1', statement: 'add(a,b) 返回 a+b' }],
+  entrypoints: [],
   batches: [{
     id: 'A',
     title: '修复 add 实现',

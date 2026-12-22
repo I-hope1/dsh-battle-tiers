@@ -29,6 +29,7 @@ git(ROOT, 'commit', '-m', 'chore: base')
 const campaign = await core.initCampaign(ROOT, {
   goal: '纯新增模块 + 测试，验证 logic 变异',
   invariants: [{ id: 'C1', statement: 'formatSum 输出正确和' }],
+  entrypoints: [],
   batches: [{
     id: 'A',
     title: '新增 math/format 模块',

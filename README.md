@@ -185,9 +185,10 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
    battle_init(
      goal: "把 Mixin 重织入修好并锁定 L0 不漂移",
      invariants: [{ id: "C1", statement: "..." }, ...],
+     entrypoints: [{ id: "EP1", statement: "公开 API /mixin/reweave" }, ...],  // 必须显式声明；没有就传 []
      batches: [
-       { id: "A", coupling: "low",  scope: ["src/mixin/"], acceptance: ["./gradlew test --tests MixinTest"], invariants: ["C1"] },
-       { id: "B", coupling: "high", scope: ["src/core/"],  acceptance: ["./gradlew test"], invariants: ["C2"] }
+       { id: "A", coupling: "low",  scope: ["src/mixin/"], acceptance: ["./gradlew test --tests MixinTest"], invariants: ["C1"], entrypoints: ["EP1"] },
+       { id: "B", coupling: "high", scope: ["src/core/"],  acceptance: ["./gradlew test"], invariants: ["C2"], entrypoints: [] }
      ]
    )
    ```
@@ -230,14 +231,14 @@ battle_audit(campaign="20261110151719-745f")
 
 | 工具 | 作用 | 关键参数 | 返回 |
 |---|---|---|---|
-| `battle_init` | 建立战役、写 `.battle/campaign.json` | `goal`, `invariants[]`, `batches[]`（每批可带 `shell` / `env` / `command_prefix`）, `base_branch?`, `repo?` | 压缩状态 + 下一步 |
+| `battle_init` | 建立战役、写 `.battle/campaign.json`；不变量/公开入口必须分配到批次 | `goal`, `invariants[]`, `entrypoints[]`（必填，可为 []）, `batches[]`（每批可带 `invariants` / `entrypoints` / `shell` / `env` / `command_prefix`）, `base_branch?`, `repo?` | 压缩状态 + 下一步 |
 | `battle_status` | 读战役状态/缺口 | `repo?` | markdown 摘要 |
 | `battle_brief` | 生成战术指令包 | `batch`, `repo?` | BRIEF 全文 + 路径 |
 | `battle_dispatch` | 建 worktree + 分支 + BRIEF；spawn 时拉起 **durable Team 成员**（无 Team 服务回退子代理），并自动建共享任务 | `batch`/`batches[]`, `spawn=true`, `mode?(auto/team/subagent)`, `base?` | 分支/worktree/成员名/任务 id |
-| `battle_probe` | 运行探针、记账；超时自动转后台 job | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `baseline?`, `timeout_ms?`, `background?`, `background_after_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（TERMINAL / BASELINE / harness-error / stale / dirty）/ 日志路径 / job id |
+| `battle_probe` | 运行探针、记账；超时自动转后台 job | `cmd`, `batch?`, `cwd?`, `invariants?`, `entrypoints?`（验证的公开入口 id）, `expect_exit?`, `baseline?`, `timeout_ms?`, `background?`, `background_after_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（TERMINAL / BASELINE / harness-error / stale / dirty）/ 日志路径 / job id |
 | `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写或 unified diff 补丁，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（`{path,find,replace}` 或 `{patch|patchFile}`）, `patch?`（单条 diff/补丁文件路径）, `combine?`, `paths[]`（revert，仅实现文件）, `invariants?`, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 不变量锚点 / 恢复校验 |
 | `battle_merge` | 梯队合流 + 逐批验收；integration 模式先集成验证再更新基线分支（不要求主工作树切分支） | `batches[]?`, `integration?`, `union_cmd?`, `union_invariants?`, `union_label?` | 每批 merge commit / union 证据 / 失败点 |
-| `battle_report` | 生成 `docs(status)` 战报 | `accepted_debt[]?`, `repo?`, `write?` | 压缩战报 markdown（§2.1 口径 / §3.1 变异锚点 / §5.1 挂账债务） |
+| `battle_report` | 生成 `docs(status)` 战报（含需求覆盖矩阵） | `accepted_debt[]?`（新战役：`{text, contract_impact:"none"|"violates"}`）, `replace_accepted_debt?`, `repo?`, `write?` | 压缩战报 markdown（§2.1 口径 / §3 需求覆盖矩阵 / §3.3 变异锚点 / §5.1 挂账债务） |
 | `battle_invalidate` | 作废不可信证据（保留记录，排除计数） | `evidence_id`, `reason`, `superseded_by?` | 作废后的记录摘要 |
 | `battle_release` | 释放 inactive 团队成员的运行时（roster 名额不回收） | `member?`, `campaign?` | 释放清单 + 平台限制说明 |
 | `battle_audit` | 零信任机械审计 | `repo?` | PASS/REJECT + 阻断项 |
@@ -304,10 +305,11 @@ battle_audit(campaign="20261110151719-745f")
   更早的同 label 记录标 SUPERSEDED。战报 §2.1 固定解释口径。
 - **终态对账**：审计按 batch+label 取最后一条，最新不是 PASS → `STALE_PROBE` 阻断（历史 FAIL 必须被
   同 label 的绿证据覆盖；靠换 label 掩盖不再可行）。
-- **变异语义锚点**：`battle_mutation(invariants:[...])` 记录不变量；战报 §3.1 自动生成
+- **变异语义锚点**：`battle_mutation(invariants:[...])` 记录不变量；战报 §3.3 自动生成
   「变异点 → 变红用例 → 不变量 id」表，不再只报数量。
 - **挂账债务槽位**：`battle_report(accepted_debt:[...])` 写入战报 §5.1（与 §5 机械缺口分开）；
   审计 PASS 时仍会以 `ACCEPTED_DEBT` warning 提醒盲态指挥官「PASS ≠ 无债」。
+- **需求覆盖门禁（0.10.0）**：见下一节；`accepted_debt` 必须声明 `contract_impact`，触及契约的局限不再能“已接受”。
 - **封版漂移**：封版后基线分支继续前进时，审计给 `POST_SEAL_DRIFT` warning（封版证据不再对应当前 HEAD）。
 - **战报归属**：`battle_report`/`battle_seal` 始终针对 `campaign.baseBranch`；基线分支未 checkout 时先 staging，seal 时用临时 worktree 提交到该分支，主工作树保持干净。
 - **集成合流**：`battle_merge(integration:true, union_cmd:"...")` 在独立集成 worktree 里按序合流 +
@@ -316,6 +318,27 @@ battle_audit(campaign="20261110151719-745f")
   主工作树就在基线分支 → `merge --ff-only`；主工作树在 main、基线是 `feat/x` → 在对应 worktree FF
   或 CAS `update-ref`，**主工作树不切换**；失败时基线分支保持原状，避免“先合 main 再补全量”的裸奔窗口。
   直接模式（无 `integration`）仍要求主工作树在基线分支。
+
+### 需求覆盖门禁（0.10.0）
+
+审计不再只问“每个批次有没有有效证据”，还机械追问三件事：
+
+1. **未分配批次的业务不变量** → `INVARIANT_UNASSIGNED` 阻断；
+   `battle_init` 时就要求每个不变量至少出现在一个 `batches[].invariants`，否则拒绝建战役。
+2. **公开入口**：
+   - `battle_init` 必须显式声明 `entrypoints: [{id, statement}] `（没有公开入口也要传 `[]`）；
+   - 每个入口必须分配到 `batches[].entrypoints`（`ENTRYPOINT_UNASSIGNED` 阻断）；
+   - 每个入口必须有至少一条带 `entrypoints:["EP1"]` 标签的**通过探针**（`ENTRYPOINT_UNVERIFIED` 阻断）；
+   - 入口 id 与不变量 id 不能重名（保证文本引用可机械判定）；显式空清单给 `ENTRYPOINTS_EMPTY` warning。
+3. **已接受局限是否违反原始契约**：
+   - 新战役的 `accepted_debt` 必须是对象并声明 `contract_impact: "none" | "violates"`（旧版字符串仅兼容旧战役）；
+   - 声明 `violates`、引用任何不变量/公开入口 id、或措辞含 未覆盖/未验证/未实现/绕过/违反/violat/not implemented… → `DEBT_VIOLATES_CONTRACT` 阻断；
+   - 未分类的旧格式在新战役 → `DEBT_UNCLASSIFIED` 阻断；只有不触及契约的 `none` 局限才作为 `ACCEPTED_DEBT` warning 挂账；
+   - 可用 `battle_report(accepted_debt:[{...}], replace_accepted_debt:true)` 把旧字符串债务迁移为已分类对象。
+4. **旧版战役（contract v1）**：不追溯阻断公开入口（发 `LEGACY_COVERAGE_GATE` / `ENTRYPOINTS_UNDECLARED` 警告）；
+   但未分配不变量、以及旧债务里的契约引用/违约措辞仍会阻断。建议新战役用 `battle_init` 重建契约后开工。
+5. 战报新增 **§3.1 不变量覆盖矩阵**（含分配批次列）、**§3.2 公开入口验证矩阵**、§5.1 债务分类；
+   缺口清单同步显示未分配/未验证/违反契约项。审计 JSON 增加 `coverage` 字段。
 
 ### 中断与后台化（0.9.0）
 

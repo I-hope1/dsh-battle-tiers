@@ -30,12 +30,14 @@ const batchSpec = (id, scope) => ({
   coupling: 'low',
   scope: [scope],
   acceptance: ['node -e "process.exit(0)"'],
+  invariants: ['C1'],
   requireMutation: false,
 })
 
 const campaign = await core.initCampaign(ROOT, {
   goal: '终态对账与集成合流',
   invariants: [{ id: 'C1', statement: '一' }],
+  entrypoints: [],
   batches: [batchSpec('A', 'src/a/'), batchSpec('B', 'src/b/')],
 })
 const dispatched = await core.dispatchBatches(ROOT, campaign, ['A', 'B'])
@@ -87,12 +89,12 @@ assert.deepEqual(mutation.record.invariants, ['C1'])
 await core.runProbe(ROOT, campaign, { cmd: 'node -e "process.exit(0)"', batch: 'B', label: 'gate', invariants: ['C1'] })
 
 // 挂账债务 + 战报 §5.1 / §3.1
-campaign.acceptedDebts = ['真机 DCEVM 批次未端到端复跑（只做了单元回归）']
+campaign.acceptedDebts = [{ text: '真机 DCEVM 批次未端到端复跑（只做了单元回归）', contractImpact: 'none', invariants: [], entrypoints: [] }]
 await core.saveCampaign(ROOT, campaign)
 const report = await core.reportCampaign(ROOT, campaign, { write: false })
 assert.match(report.markdown, /## 5\.1 已接受局限 \/ 挂账债务 \(1\)/)
 assert.match(report.markdown, /真机 DCEVM 批次未端到端复跑/)
-assert.match(report.markdown, /## 3\.1 变异语义锚点/)
+assert.match(report.markdown, /### 3\.3 变异语义锚点/)
 assert.match(report.markdown, /C1/)
 assert.match(report.markdown, /BASELINE/)
 assert.match(report.markdown, /红基线/)
@@ -142,6 +144,7 @@ git(STALE_ROOT, 'commit', '-m', 'chore: fixture')
 const staleCampaign = await core.initCampaign(STALE_ROOT, {
   goal: '终态 FAIL 必须阻断',
   invariants: [],
+  entrypoints: [],
   batches: [{ id: 'A', acceptance: ['node -e "process.exit(0)"'], requireMutation: false, scope: ['src/'] }],
 })
 const staleDispatch = await core.dispatchBatches(STALE_ROOT, staleCampaign, ['A'])

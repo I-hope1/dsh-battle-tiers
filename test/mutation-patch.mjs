@@ -27,6 +27,7 @@ git(ROOT, 'commit', '-m', 'chore: fixture')
 const campaign = await core.initCampaign(ROOT, {
   goal: '验证 unified diff 变异',
   invariants: [{ id: 'C1', statement: 'add 返回正确和' }],
+  entrypoints: [],
   batches: [{
     id: 'A',
     title: '补丁变异批次',

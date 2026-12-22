@@ -453,6 +453,82 @@ function worktreePath(repo, batch) {
   return resolve(repo, relative)
 }
 
+const CONTRACT_VERSION = 2
+
+/** 是否为启用需求覆盖门禁的契约（0.10.0 起 battle_init 建立的战役）。 */
+export function requiresCoverageGate(campaign) {
+  return Number(campaign?.contract?.version) >= CONTRACT_VERSION
+}
+
+/** 在自由文本里按 token 边界匹配契约 id（C1/EP2 等），避免 C1 命中 C10。 */
+function mentionsContractId(text, id) {
+  if (!id) return false
+  const special = '.*+?^$()|[]{}' + String.fromCharCode(92)
+  const escaped = String(id).split('').map((ch) => (special.includes(ch) ? String.fromCharCode(92) + ch : ch)).join('')
+  return new RegExp('(^|[^A-Za-z0-9_])' + escaped + '($|[^A-Za-z0-9_])').test(String(text ?? ''))
+}
+
+/** “已接受局限”里出现这些词，说明它自认触及了契约覆盖/实现承诺。 */
+const DEBT_VIOLATION_RE = /(违反|违背|违约|不满足|未满足|未实现|未覆盖|未验证|绕过|规避|破坏契约|violat|breach|not implemented|unimplemented|not covered|uncovered|not verified|unverified|bypass|waive)/i
+
+/** 规范化一条已接受局限：字符串是旧格式（未分类）；对象需 text + contract_impact。 */
+export function normalizeAcceptedDebt(item) {
+  if (typeof item === 'string') {
+    const text = item.trim()
+    if (!text) throw new Error('accepted_debt 条目不能为空')
+    return { text, contractImpact: null, invariants: [], entrypoints: [] }
+  }
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    throw new Error('accepted_debt 条目必须是对象或字符串')
+  }
+  const text = String(item.text ?? '').trim()
+  if (!text) throw new Error('accepted_debt.text 不能为空')
+  const rawImpact = item.contract_impact ?? item.contractImpact
+  if (text && rawImpact !== undefined && rawImpact !== null && rawImpact !== '' && rawImpact !== 'none' && rawImpact !== 'violates') {
+    throw new Error('accepted_debt.contract_impact 只能是 "none" 或 "violates"')
+  }
+  const theImpact = rawImpact === 'none' || rawImpact === 'violates' ? rawImpact : null
+  const invariants = (Array.isArray(item.invariants) ? item.invariants : []).map((value) => String(value)).filter(Boolean)
+  const entrypoints = (Array.isArray(item.entrypoints) ? item.entrypoints : []).map((value) => String(value)).filter(Boolean)
+  return { text, contractImpact: theImpact, invariants, entrypoints }
+}
+
+/** 收集一条局限实际触及的契约要素（显式引用 + 文本里的 id/违约措辞）。 */
+export function inspectAcceptedDebt(campaign, item) {
+  const debt = normalizeAcceptedDebt(item)
+  const invariants = new Set(debt.invariants)
+  const entrypoints = new Set(debt.entrypoints)
+  for (const invariant of campaign.invariants ?? []) {
+    if (mentionsContractId(debt.text, invariant.id)) invariants.add(invariant.id)
+  }
+  for (const entrypoint of campaign.entrypoints ?? []) {
+    if (mentionsContractId(debt.text, entrypoint.id)) entrypoints.add(entrypoint.id)
+  }
+  const reasons = []
+  if (debt.contractImpact === 'violates') reasons.push('contract_impact=violates')
+  if (invariants.size) reasons.push('引用不变量: ' + [...invariants].join(', '))
+  if (entrypoints.size) reasons.push('引用公开入口: ' + [...entrypoints].join(', '))
+  const phrase = debt.text.match(DEBT_VIOLATION_RE)
+  if (phrase) reasons.push('措辞表明契约缺口: ' + phrase[0])
+  return { debt, violates: reasons.length > 0, reasons, invariants: [...invariants], entrypoints: [...entrypoints] }
+}
+
+/** battle_report 入库前校验；新契约（v2）要求显式 contract_impact 与已声明 id。 */
+export function prepareAcceptedDebt(campaign, item, options = {}) {
+  const strict = options.strict === true
+  const debt = normalizeAcceptedDebt(item)
+  if (strict && debt.contractImpact === null) {
+    throw new Error('新战役的 accepted_debt 必须是对象并显式声明 contract_impact: "none" | "violates"（旧字符串格式仅兼容旧版战役）；例如 {text:"macOS 未做性能基准", contract_impact:"none"}')
+  }
+  for (const id of debt.invariants) {
+    if (!campaign.invariants.some((invariant) => invariant.id === id)) throw new Error('accepted_debt 引用了不存在的不变量: ' + id)
+  }
+  for (const id of debt.entrypoints) {
+    if (!campaign.entrypoints.some((entrypoint) => entrypoint.id === id)) throw new Error('accepted_debt 引用了不存在的公开入口: ' + id)
+  }
+  return debt
+}
+
 /**
  * 兼容旧版/外部写入的 campaign.json：补齐默认字段。
  * 这是 paths[1] TypeError 的根因修复——绝不能让 undefined 进入 path.resolve。
@@ -463,10 +539,23 @@ function normalizeCampaign(campaign, repo) {
   campaign.schema = campaign.schema ?? 'dsh-battle-tiers/1'
   campaign.stateDir = typeof campaign.stateDir === 'string' && campaign.stateDir.trim() ? campaign.stateDir : STATE_DIR
   campaign.invariants = Array.isArray(campaign.invariants) ? campaign.invariants : []
+  campaign.entrypoints = (Array.isArray(campaign.entrypoints) ? campaign.entrypoints : [])
+    .map((entrypoint) => {
+      if (typeof entrypoint === 'string') return { id: entrypoint.trim(), statement: '' }
+      return { id: String(entrypoint?.id ?? '').trim(), statement: String(entrypoint?.statement ?? '').trim() }
+    })
+    .filter((entrypoint) => entrypoint.id)
+  // 契约版本：新战役 = v2（启用需求覆盖门禁）；旧战役 = v1（audit 只发 legacy 警告，避免追溯性阻断）。
+  campaign.contract = {
+    version: Number(campaign.contract?.version) >= CONTRACT_VERSION ? CONTRACT_VERSION : 1,
+    entrypointsDeclared: campaign.contract?.entrypointsDeclared === true,
+  }
   // Agent Team roster 只增不减（平台无删除 API）；记录本战役创建/复用的成员，便于 release 与审计。
   // 已接受局限 / 挂账债务：与机械缺口分开呈现，审计 PASS 也要让盲态指挥官看到。
   campaign.acceptedDebts = (Array.isArray(campaign.acceptedDebts) ? campaign.acceptedDebts : [])
-    .map((debt) => String(debt ?? '').trim())
+    .map((debt) => {
+      try { return normalizeAcceptedDebt(debt) } catch { return null }
+    })
     .filter(Boolean)
   campaign.teamWorkers = (Array.isArray(campaign.teamWorkers) ? campaign.teamWorkers : [])
     .filter((worker) => worker && typeof worker.name === 'string')
@@ -483,6 +572,7 @@ function normalizeCampaign(campaign, repo) {
     scope: Array.isArray(batch?.scope) ? batch.scope : [],
     acceptance: Array.isArray(batch?.acceptance) ? batch.acceptance : [],
     invariants: Array.isArray(batch?.invariants) ? batch.invariants : [],
+    entrypoints: (Array.isArray(batch?.entrypoints) ? batch.entrypoints : []).map(String),
     requireMutation: batch?.requireMutation !== false,
     /** 独占批次（如性能测试）：未完成前禁止并行派发其他批次。 */
     exclusive: batch?.exclusive === true,
@@ -682,6 +772,17 @@ export async function initCampaign(repo, input) {
     invariantIds.add(id)
     return { id, statement: assertNonEmpty(item?.statement, `不变量 ${id} 的 statement`) }
   })
+  if (!Array.isArray(input.entrypoints)) {
+    throw new Error('需求覆盖门禁：battle_init 必须显式声明 entrypoints（公开入口清单；没有任何公开入口也要显式传 []）')
+  }
+  const entrypointIds = new Set()
+  const entrypoints = input.entrypoints.map((item) => {
+    const id = assertNonEmpty(item?.id, 'entrypoints[].id')
+    if (entrypointIds.has(id)) throw new Error('公开入口 id 重复: ' + id)
+    if (invariantIds.has(id)) throw new Error('公开入口 id 与不变量 id 冲突: ' + id + '（两个命名空间需唯一，文本引用才可机械判定）')
+    entrypointIds.add(id)
+    return { id, statement: assertNonEmpty(item?.statement, '公开入口 ' + id + ' 的 statement') }
+  })
   const batchesRaw = Array.isArray(input.batches) ? input.batches : []
   if (batchesRaw.length === 0) throw new Error('batches 至少需要一个批次')
 
@@ -722,6 +823,10 @@ export async function initCampaign(repo, input) {
     for (const ref of batchInvariants) {
       if (!invariantIds.has(ref)) throw new Error(`批次 ${id} 引用了不存在的不变量: ${ref}`)
     }
+    const batchEntrypoints = (Array.isArray(item.entrypoints) ? item.entrypoints : []).map(String)
+    for (const ref of batchEntrypoints) {
+      if (!entrypointIds.has(ref)) throw new Error(`批次 ${id} 引用了不存在的公开入口: ${ref}`)
+    }
     return {
       id,
       title: String(item.title ?? id).trim() || id,
@@ -729,6 +834,7 @@ export async function initCampaign(repo, input) {
       scope: (Array.isArray(item.scope) ? item.scope : []).map((s) => String(s).trim()).filter(Boolean),
       acceptance,
       invariants: batchInvariants,
+      entrypoints: batchEntrypoints,
       requireMutation: item.requireMutation !== false && item.require_mutation !== false,
       exclusive: item.exclusive === true,
       testPaths: (Array.isArray(item.test_paths) ? item.test_paths : Array.isArray(item.testPaths) ? item.testPaths : []).map(String),
@@ -751,12 +857,26 @@ export async function initCampaign(repo, input) {
     }
   })
 
+  // 需求覆盖门禁（init 即 fail-closed）：不变量/公开入口必须至少分配给一个批次。
+  const assignedInvariants = new Set(batches.flatMap((batch) => batch.invariants))
+  const unassignedInvariants = invariants.filter((invariant) => !assignedInvariants.has(invariant.id)).map((invariant) => invariant.id)
+  if (unassignedInvariants.length) {
+    throw new Error('需求覆盖门禁：不变量 ' + unassignedInvariants.join(', ') + ' 未分配给任何批次；请加入 batches[].invariants，或由人类确认后从契约移除')
+  }
+  const assignedEntrypoints = new Set(batches.flatMap((batch) => batch.entrypoints))
+  const unassignedEntrypoints = entrypoints.filter((entrypoint) => !assignedEntrypoints.has(entrypoint.id)).map((entrypoint) => entrypoint.id)
+  if (unassignedEntrypoints.length) {
+    throw new Error('需求覆盖门禁：公开入口 ' + unassignedEntrypoints.join(', ') + ' 未分配给任何批次；请加入 batches[].entrypoints')
+  }
+
   const campaign = {
     id: campaignId,
     schema: 'dsh-battle-tiers/2',
     stateDir: join(STATE_DIR, 'campaigns', campaignId),
     goal,
     invariants,
+    entrypoints,
+    contract: { version: CONTRACT_VERSION, entrypointsDeclared: true },
     batches,
     baseBranch,
     baseCommit,
@@ -790,6 +910,8 @@ export function campaignSummary(repo, campaign) {
     `- 阶段: ${campaign.stage}`,
     `- 基线: ${campaign.baseBranch} @ ${shortSha(campaign.baseCommit)}`,
     `- 不变量: ${campaign.invariants.length ? campaign.invariants.map((i) => i.id).join(', ') : '(未声明)'}`,
+    `- 公开入口: ${campaign.entrypoints?.length ? campaign.entrypoints.map((i) => `${i.id}(${i.statement})`).join(', ') : (requiresCoverageGate(campaign) ? '(显式无公开入口)' : '(旧版未声明)')}`,
+    `- 契约门禁: ${requiresCoverageGate(campaign) ? 'v2（不变量分配 + 公开入口验证 + 挂账契约检查）' : 'v1 legacy（仅警告）'}`,
     ...(() => {
       const others = listCampaigns(repo).filter((item) => item.id !== campaign.id)
       return others.length
@@ -882,8 +1004,15 @@ function isValidKill(record) {
 function campaignGaps(campaign, index) {
   const gaps = []
   const covered = new Set()
+  const entrypointCoverage = new Map((campaign.entrypoints ?? []).map((entrypoint) => [entrypoint.id, []]))
   for (const record of index) {
-    if (isPositiveEvidence(record) && Array.isArray(record.invariants)) record.invariants.forEach((id) => covered.add(id))
+    if (!isPositiveEvidence(record)) continue
+    if (Array.isArray(record.invariants)) record.invariants.forEach((id) => covered.add(id))
+    if (Array.isArray(record.entrypoints)) {
+      for (const id of record.entrypoints) {
+        if (entrypointCoverage.has(id)) entrypointCoverage.get(id).push(record.id)
+      }
+    }
   }
   for (const batch of campaign.batches) {
     const records = index.filter((record) => record.batch === batch.id)
@@ -893,8 +1022,29 @@ function campaignGaps(campaign, index) {
     if (!probes.some(isPositiveEvidence)) gaps.push(`批次 ${batch.id} 缺少通过的实证探针`)
     if (batch.requireMutation && !mutations.some(isValidKill)) gaps.push(`批次 ${batch.id} 缺少可击杀的变异检查（纯新增批次请用 logic 变异）`)
   }
+  const assignedInvariants = new Map(campaign.invariants.map((invariant) => [
+    invariant.id,
+    campaign.batches.filter((batch) => batch.invariants.includes(invariant.id)).map((batch) => batch.id),
+  ]))
   for (const invariant of campaign.invariants) {
+    if (!(assignedInvariants.get(invariant.id) ?? []).length) gaps.push(`不变量 ${invariant.id} 尚未分配给任何批次`)
     if (!covered.has(invariant.id)) gaps.push(`不变量 ${invariant.id} 无任何通过证据覆盖`)
+  }
+  if (requiresCoverageGate(campaign)) {
+    if (campaign.contract?.entrypointsDeclared !== true) gaps.push('契约未显式声明公开入口（entrypoints）')
+    for (const entrypoint of campaign.entrypoints ?? []) {
+      const assigned = campaign.batches.filter((batch) => batch.entrypoints.includes(entrypoint.id)).map((batch) => batch.id)
+      if (!assigned.length) gaps.push(`公开入口 ${entrypoint.id} 尚未分配给任何批次`)
+      if (!(entrypointCoverage.get(entrypoint.id) ?? []).length) gaps.push(`公开入口 ${entrypoint.id} 未经验证（需 battle_probe(..., entrypoints:["${entrypoint.id}"]) 的通过证据）`)
+    }
+  }
+  for (const debt of campaign.acceptedDebts ?? []) {
+    let inspection
+    try { inspection = inspectAcceptedDebt(campaign, debt) } catch { gaps.push('已接受局限格式无效'); continue }
+    if (requiresCoverageGate(campaign) && inspection.debt.contractImpact === null) {
+      gaps.push(`已接受局限未声明 contract_impact（none/violates）: ${inspection.debt.text}`)
+    }
+    if (inspection.violates) gaps.push(`已接受局限实际违反原始契约（${inspection.reasons.join('; ')}）: ${inspection.debt.text}`)
   }
   return gaps
 }
@@ -907,6 +1057,7 @@ function campaignGaps(campaign, index) {
 export function buildBrief(repo, campaign, batch) {
   const path = worktreePath(repo, batch)
   const invariants = campaign.invariants.filter((item) => batch.invariants.includes(item.id))
+  const entrypoints = (campaign.entrypoints ?? []).filter((item) => batch.entrypoints.includes(item.id))
   const lines = [
     `# 战术指令包 · 战役 ${campaign.id} · 批次 ${batch.id}`,
     '',
@@ -928,6 +1079,14 @@ export function buildBrief(repo, campaign, batch) {
       ? invariants.map((item) => `- **${item.id}**: ${item.statement}`).join('\n')
       : '- 本批次无专属不变量；仍不得破坏战役级不变量。',
     '',
+    '## 2.1 必须验证的公开入口（Entrypoints）',
+    ...(entrypoints.length
+      ? [
+        ...entrypoints.map((item) => `- **${item.id}**: ${item.statement}`),
+        '- 验证方式：用 `battle_probe(..., entrypoints:["入口 id"])` 记录通过证据；没有带 entrypoints 标签的通过探针，审计会阻断 ENTRYPOINT_UNVERIFIED。',
+      ]
+      : ['- 本批次没有分配公开入口。']),
+    '',
     '## 3. 验收标准（必须真实执行）',
     ...batch.acceptance.map((cmd) => `- \`${cmd}\``),
     '',
@@ -940,6 +1099,7 @@ export function buildBrief(repo, campaign, batch) {
     '- 红基线/历史失败证据：用 `battle_probe(..., expect_exit:1)` 或显式 `baseline:true` 标记，不计入终态分母；',
     '  同一 batch+label 的 FAIL 必须被后续绿证据覆盖，否则审计 `STALE_PROBE` 阻断合流；不要靠换 label 掩盖旧 FAIL。',
     '- 变异检查必须带 `invariants:["C1", ...]`：战报 §3.1 会自动生成「变异点 → 变红用例 → 不变量」语义锚点，只报数量不算交付。',
+    '- 公开入口验证的探针必须带 `entrypoints:["EP1", ...]`（与 battle_init 声明一致）；否则审计会判定未验证。',
     batch.requireMutation
       ? [
         '- 必须执行 `battle_mutation`，按变更形态选策略：',
@@ -1189,6 +1349,12 @@ export async function runProbe(repo, campaign, input) {
   const env = { ...(batch?.env ?? {}), ...(input.env ?? {}) }
   const note = typeof input.note === 'string' && input.note.trim() ? input.note.trim() : null
   const fresh = input.fresh === true
+  const entrypointRefs = (Array.isArray(input.entrypoints) ? input.entrypoints : []).map(String).filter(Boolean)
+  for (const id of entrypointRefs) {
+    if (!(campaign.entrypoints ?? []).some((entrypoint) => entrypoint.id === id)) {
+      throw new Error('未知公开入口: ' + id + '（已声明: ' + ((campaign.entrypoints ?? []).map((entrypoint) => entrypoint.id).join(', ') || '无') + '）；公开入口需在 battle_init.entrypoints 声明并分配给批次')
+    }
+  }
 
   const headResult = await runGit(cwd, ['rev-parse', '--short', 'HEAD'])
   const branchResult = await runGit(cwd, ['symbolic-ref', '--short', 'HEAD'])
@@ -1233,6 +1399,7 @@ export async function runProbe(repo, campaign, input) {
     batch: input.batch ?? null,
     label: input.label ?? null,
     invariants: Array.isArray(input.invariants) ? input.invariants : [],
+    entrypoints: entrypointRefs,
     baseCmd,
     cmd,
     cwd,
@@ -2253,10 +2420,18 @@ export async function reportCampaign(repo, campaign, options = {}) {
   const generatedAt = nowIso()
   const batchStats = []
   const invariantCoverage = new Map(campaign.invariants.map((item) => [item.id, []]))
+  const entrypointCoverage = new Map((campaign.entrypoints ?? []).map((entrypoint) => [entrypoint.id, []]))
   for (const record of index) {
-    if (!isPositiveEvidence(record) || !Array.isArray(record.invariants)) continue
-    for (const invariantId of record.invariants) {
-      if (invariantCoverage.has(invariantId)) invariantCoverage.get(invariantId).push(record.id)
+    if (!isPositiveEvidence(record)) continue
+    if (Array.isArray(record.invariants)) {
+      for (const invariantId of record.invariants) {
+        if (invariantCoverage.has(invariantId)) invariantCoverage.get(invariantId).push(record.id)
+      }
+    }
+    if (Array.isArray(record.entrypoints)) {
+      for (const entrypointId of record.entrypoints) {
+        if (entrypointCoverage.has(entrypointId)) entrypointCoverage.get(entrypointId).push(record.id)
+      }
     }
   }
   for (const batch of campaign.batches) {
@@ -2322,12 +2497,25 @@ export async function reportCampaign(repo, campaign, options = {}) {
   }
   if (batchStats.every((stat) => stat.diffStat.files.length === 0)) lines.push('| - | (无改动) | - | - |')
   if (sensitiveCount > 0) lines.push('', '> ⚠ 有 ' + sensitiveCount + ' 个测试/构建/CI 相关文件被改动：主指挥官应追问是否削弱了断言或门禁（diffStat 只陈述事实，不做裁决）。')
-  lines.push('', '## 3. 不变量证据矩阵', '| 不变量 | 声明 | 覆盖证据 |', '| --- | --- | --- |')
+  lines.push('', '## 3. 需求覆盖矩阵', '### 3.1 不变量（Invariants）', '| 不变量 | 声明 | 分配批次 | 覆盖证据 |', '| --- | --- | --- | --- |')
   for (const invariant of campaign.invariants) {
     const covered = invariantCoverage.get(invariant.id) ?? []
-    lines.push(`| ${invariant.id} | ${invariant.statement} | ${covered.length ? covered.map((id) => shortSha(id.replace(/^ev-/, ''))).join(', ') : '**无**'} |`)
+    const batches = campaign.batches.filter((batch) => batch.invariants.includes(invariant.id)).map((batch) => batch.id)
+    lines.push(`| ${invariant.id} | ${invariant.statement} | ${batches.length ? batches.join(', ') : '**未分配**'} | ${covered.length ? covered.map((id) => shortSha(id.replace(/^ev-/, ''))).join(', ') : '**无**'} |`)
   }
-  lines.push('', '### 3.1 变异语义锚点（变异点 → 变红用例 → 不变量）')
+  if (campaign.invariants.length === 0) lines.push('| - | (未声明业务不变量) | - | - |')
+  const entrypointList = campaign.entrypoints ?? []
+  lines.push('', '### 3.2 公开入口（Entrypoints）', '| 入口 | 说明 | 分配批次 | 验证证据 | 状态 |', '| --- | --- | --- | --- | --- |')
+  for (const entrypoint of entrypointList) {
+    const batches = campaign.batches.filter((batch) => batch.entrypoints.includes(entrypoint.id)).map((batch) => batch.id)
+    const evidence = entrypointCoverage.get(entrypoint.id) ?? []
+    const state = evidence.length === 0 ? '**未验证**' : batches.length === 0 ? '**未分配**' : '✓'
+    lines.push(`| ${entrypoint.id} | ${mdCell(entrypoint.statement, 80)} | ${batches.length ? batches.join(', ') : '**未分配**'} | ${evidence.length ? evidence.map((id) => shortSha(id.replace(/^ev-/, ''))).join(', ') : '**无**'} | ${state} |`)
+  }
+  if (entrypointList.length === 0) {
+    lines.push(`| - | ${requiresCoverageGate(campaign) ? '显式声明无公开入口（entrypoints: []）' : '旧版战役未声明公开入口（需求覆盖门禁未覆盖）'} | - | - | - |`)
+  }
+  lines.push('', '### 3.3 变异语义锚点（变异点 → 变红用例 → 不变量）')
   lines.push('| 批次 | 变异点 | 变红用例 | 不变量 |', '| --- | --- | --- | --- |')
   let anchorCount = 0
   for (const record of index) {
@@ -2364,7 +2552,19 @@ export async function reportCampaign(repo, campaign, options = {}) {
   lines.push(...(gaps.length ? gaps.map((gap) => `- ${gap}`) : ['- 无']))
   const acceptedDebts = Array.isArray(campaign.acceptedDebts) ? campaign.acceptedDebts : []
   lines.push('', `## 5.1 已接受局限 / 挂账债务 (${acceptedDebts.length})`)
-  lines.push(...(acceptedDebts.length ? acceptedDebts.map((debt) => `- ${debt}`) : ['- 无']))
+  lines.push(...(acceptedDebts.length
+    ? acceptedDebts.map((rawDebt) => {
+      let inspection
+      try { inspection = inspectAcceptedDebt(campaign, rawDebt) } catch (error) {
+        return `- [无效条目] ${messageOf(error)}`
+      }
+      const tags = []
+      if (inspection.violates) tags.push('⚠ 违反原始契约' + (inspection.reasons.length ? `（${inspection.reasons.join('; ')}）` : ''))
+      else if (inspection.debt.contractImpact === 'none') tags.push('契约影响: none')
+      else tags.push('契约影响: 未分类（旧版）')
+      return `- [${tags.join(' · ')}] ${inspection.debt.text}`
+    })
+    : ['- 无']))
   const harnessRecords = index.filter((record) => record.harnessError === true && record.invalidated !== true)
   if (harnessRecords.length) {
     lines.push(`- ${harnessRecords.length} 条 harness-error 证据（环境/命令未真正执行，不计入通过/击杀）: ${harnessRecords.map((record) => record.id).slice(0, 8).join(', ')}`)
@@ -2406,7 +2606,9 @@ export async function reportCampaign(repo, campaign, options = {}) {
       generatedAt,
       stage: campaign.stage,
       batches: batchStats,
+      contract: campaign.contract,
       invariants: campaign.invariants.map((item) => ({ ...item, evidence: invariantCoverage.get(item.id) ?? [] })),
+      entrypoints: (campaign.entrypoints ?? []).map((item) => ({ ...item, evidence: entrypointCoverage.get(item.id) ?? [] })),
       gaps,
       acceptedDebts: campaign.acceptedDebts ?? [],
       reportPath: reportRelative,
@@ -2513,16 +2715,100 @@ export async function auditCampaign(repo, campaign) {
   }
 
   const covered = new Set()
+  const invariantEvidence = new Map((campaign.invariants ?? []).map((invariant) => [invariant.id, []]))
+  const entrypointEvidence = new Map((campaign.entrypoints ?? []).map((entrypoint) => [entrypoint.id, []]))
   for (const record of index) {
-    if (isPositiveEvidence(record) && Array.isArray(record.invariants)) record.invariants.forEach((id) => covered.add(id))
+    if (!isPositiveEvidence(record)) continue
+    if (Array.isArray(record.invariants)) {
+      for (const id of record.invariants) {
+        covered.add(id)
+        if (invariantEvidence.has(id)) invariantEvidence.get(id).push(record.id)
+      }
+    }
+    if (Array.isArray(record.entrypoints)) {
+      for (const id of record.entrypoints) {
+        if (entrypointEvidence.has(id)) entrypointEvidence.get(id).push(record.id)
+      }
+    }
   }
+  const strictContract = requiresCoverageGate(campaign)
+  const invariantCoverageReport = []
   for (const invariant of campaign.invariants) {
+    const batches = campaign.batches.filter((batch) => batch.invariants.includes(invariant.id)).map((batch) => batch.id)
+    invariantCoverageReport.push({
+      id: invariant.id,
+      statement: invariant.statement,
+      batches,
+      evidence: invariantEvidence.get(invariant.id) ?? [],
+      covered: covered.has(invariant.id),
+    })
+    if (!batches.length) {
+      blocking('INVARIANT_UNASSIGNED', `需求覆盖门禁：不变量 ${invariant.id} 尚未分配给任何批次（batches[].invariants）: ${invariant.statement}`)
+    }
     if (!covered.has(invariant.id)) blocking('INVARIANT_UNCOVERED', `不变量 ${invariant.id} 没有通过证据覆盖: ${invariant.statement}`)
   }
 
+  const entrypointCoverageReport = []
+  if (!strictContract) {
+    warning('LEGACY_COVERAGE_GATE', '旧版战役（contract v1）未记录公开入口/批次分配契约；需求覆盖门禁仅发出 legacy 警告。新战役请用 battle_init 重建契约')
+  }
+  if (strictContract && campaign.contract?.entrypointsDeclared !== true) {
+    blocking('ENTRYPOINTS_UNDECLARED', '需求覆盖门禁：契约未显式声明公开入口（entrypoints）；即使没有公开入口也必须在 battle_init 传 entrypoints: []')
+  }
+  if ((campaign.entrypoints ?? []).length === 0) {
+    if (strictContract) warning('ENTRYPOINTS_EMPTY', '契约显式声明无公开入口（entrypoints: []）：请主指挥官确认没有漏报公开入口')
+    else if (campaign.contract?.entrypointsDeclared !== true) warning('ENTRYPOINTS_UNDECLARED', '旧版战役未声明公开入口；公开入口验证未纳入门禁')
+  }
+  for (const entrypoint of campaign.entrypoints ?? []) {
+    const batches = campaign.batches.filter((batch) => batch.entrypoints.includes(entrypoint.id)).map((batch) => batch.id)
+    const evidence = entrypointEvidence.get(entrypoint.id) ?? []
+    entrypointCoverageReport.push({
+      id: entrypoint.id,
+      statement: entrypoint.statement,
+      batches,
+      evidence,
+      verified: evidence.length > 0,
+    })
+    const level = strictContract ? blocking : warning
+    if (!batches.length) {
+      level('ENTRYPOINT_UNASSIGNED', `需求覆盖门禁：公开入口 ${entrypoint.id} 尚未分配给任何批次（batches[].entrypoints）: ${entrypoint.statement}`)
+    }
+    if (!evidence.length) {
+      level('ENTRYPOINT_UNVERIFIED', `需求覆盖门禁：公开入口 ${entrypoint.id} 没有通过证据验证（需 battle_probe(..., entrypoints:["${entrypoint.id}"]) 的通过证据）: ${entrypoint.statement}`)
+    }
+  }
+
   const acceptedDebts = Array.isArray(campaign.acceptedDebts) ? campaign.acceptedDebts : []
+  const debtReports = []
+  for (const rawDebt of acceptedDebts) {
+    let inspection
+    try {
+      inspection = inspectAcceptedDebt(campaign, rawDebt)
+    } catch (error) {
+      blocking('DEBT_INVALID', '已接受局限条目格式无效: ' + messageOf(error))
+      continue
+    }
+    debtReports.push({
+      text: inspection.debt.text,
+      contractImpact: inspection.debt.contractImpact,
+      violations: inspection.violates ? inspection.reasons : [],
+      violates: inspection.violates,
+    })
+    if (strictContract && inspection.debt.contractImpact === null) {
+      blocking('DEBT_UNCLASSIFIED', `需求覆盖门禁：已接受局限必须声明 contract_impact（"none"|"violates"），不能以未分类字符串挂账: ${inspection.debt.text}`)
+    }
+    if (inspection.violates) {
+      blocking('DEBT_VIOLATES_CONTRACT', `需求覆盖门禁：已接受局限实际上违反/触及原始契约（${inspection.reasons.join('; ')}）: ${inspection.debt.text} —— 不能挂账；修实现，或由人类修改原始契约后重新开战役`)
+    }
+  }
   if (acceptedDebts.length > 0) {
-    warning('ACCEPTED_DEBT', `战报挂账债务 ${acceptedDebts.length} 条（审计 PASS ≠ 无债，盲态指挥官必须看到）: ${acceptedDebts.slice(0, 3).join(' | ')}`)
+    warning('ACCEPTED_DEBT', `战报挂账债务 ${acceptedDebts.length} 条（审计 PASS ≠ 无债，盲态指挥官必须看到）: ${debtReports.slice(0, 3).map((debt) => debt.text).join(' | ')}`)
+  }
+  const coverage = {
+    contractVersion: campaign.contract?.version ?? 1,
+    invariants: invariantCoverageReport,
+    entrypoints: entrypointCoverageReport,
+    acceptedDebts: debtReports,
   }
 
   // 封版后漂移：seal 之后基线分支继续前进，封版证据不再对应当前 HEAD。
@@ -2549,6 +2835,7 @@ export async function auditCampaign(repo, campaign) {
     invalidated: index.filter((record) => record.invalidated === true).length,
     harnessErrors: index.filter((record) => record.harnessError === true && record.invalidated !== true).length,
     acceptedDebts: Array.isArray(campaign.acceptedDebts) ? campaign.acceptedDebts.length : 0,
+    coverage,
     diffStats,
     findings,
     blocking: findings.filter((finding) => finding.level === 'blocking').length,
@@ -2573,6 +2860,25 @@ export async function auditCampaign(repo, campaign) {
     for (const finding of warningFindings) lines.push(`- [${finding.code}] ${finding.message}`)
     lines.push('')
   }
+  lines.push('## 需求覆盖门禁（需求 → 批次 → 证据）')
+  lines.push('### 不变量')
+  if (invariantCoverageReport.length === 0) lines.push('- (未声明业务不变量)')
+  for (const invariant of invariantCoverageReport) {
+    lines.push(`- ${invariant.id}: 分配批次 ${invariant.batches.length ? invariant.batches.join(', ') : '**未分配**'} · 通过证据 ${invariant.covered ? '✓' : '**无**'} · ${invariant.statement}`)
+  }
+  lines.push('### 公开入口')
+  if (!strictContract && (campaign.entrypoints ?? []).length === 0) lines.push('- 旧版战役未声明公开入口（legacy 警告，不阻断）')
+  else if (entrypointCoverageReport.length === 0) lines.push('- 显式声明无公开入口（entrypoints: []）')
+  for (const entrypoint of entrypointCoverageReport) {
+    lines.push(`- ${entrypoint.id}: 分配批次 ${entrypoint.batches.length ? entrypoint.batches.join(', ') : '**未分配**'} · 验证证据 ${entrypoint.verified ? entrypoint.evidence.join(', ') : '**无**'} · ${entrypoint.statement}`)
+  }
+  lines.push('### 已接受局限')
+  if (debtReports.length === 0) lines.push('- 无')
+  for (const debt of debtReports) {
+    const tag = debt.violates ? '⚠ 违反/触及原始契约' : debt.contractImpact === 'none' ? '契约影响: none' : '契约影响: 未分类（旧版）'
+    lines.push(`- [${tag}]${debt.violations.length ? ' ' + debt.violations.join('; ') : ''} ${debt.text}`)
+  }
+  lines.push('')
   lines.push('## 结构变更摘要（git diff --numstat）')
   lines.push('| 批次 | 文件 | +/- | 标记 |', '| --- | --- | --- | --- |')
   for (const stat of diffStats) {

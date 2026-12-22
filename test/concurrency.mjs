@@ -29,6 +29,7 @@ git(ROOT, 'commit', '-m', 'chore: fixture')
 const campaign = await core.initCampaign(ROOT, {
   goal: '并行 Worker 写台账',
   invariants: [],
+  entrypoints: [],
   batches: [{ id: 'A', acceptance: ['node -e "process.exit(0)"'], requireMutation: false, scope: ['src/'] }],
 })
 const dispatched = await core.dispatchBatches(ROOT, campaign, ['A'])

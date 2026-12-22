@@ -54,7 +54,8 @@ console.log('✓ cleanupWorktrees 返回 {removed, failures}，无 TypeError')
 const first = await core.initCampaign(ROOT, {
   goal: '新战役',
   invariants: [{ id: 'C1', statement: 'y' }],
-  batches: [{ id: 'A', acceptance: ['node -e "process.exit(0)"'] }],
+  entrypoints: [],
+  batches: [{ id: 'A', invariants: ['C1'], acceptance: ['node -e "process.exit(0)"'] }],
 })
 assert.equal(first.schema, 'dsh-battle-tiers/2')
 assert.match(first.stateDir, /^\.battle[\\/]campaigns[\\/]battle-/)
@@ -74,11 +75,11 @@ writeFileSync(join(ROOT, '.battle', 'campaign.json'), JSON.stringify(activeForei
 // 让指针失效，回退到 legacy
 writeFileSync(join(ROOT, '.battle', 'current.json'), JSON.stringify({ stateDir: '.battle' }, null, 2))
 await assert.rejects(
-  core.initCampaign(ROOT, { goal: 'x', invariants: [], batches: [{ id: 'B', acceptance: ['true'] }] }),
+  core.initCampaign(ROOT, { goal: 'x', invariants: [], entrypoints: [], batches: [{ id: 'B', acceptance: ['true'] }] }),
   /force=true/,
 )
 const forced = await core.initCampaign(ROOT, {
-  goal: 'x', invariants: [], batches: [{ id: 'B', acceptance: ['true'] }], force: true,
+  goal: 'x', invariants: [], entrypoints: [], batches: [{ id: 'B', acceptance: ['true'] }], force: true,
 })
 assert.equal(forced.id.startsWith('battle-'), true)
 console.log('✓ 进行中战役需 force=true 才能另起，且不删除旧状态')

@@ -38,8 +38,9 @@ const mainBefore = git(ROOT, 'rev-parse', 'main').trim()
 const campaign = await core.initCampaign(ROOT, {
   goal: '主工作树停在 main，合流到 feat 基线',
   invariants: [{ id: 'C1', statement: '一' }],
+  entrypoints: [],
   baseBranch: 'feat/base',
-  batches: [{ id: 'A', acceptance: ['node -e "process.exit(0)"'], requireMutation: false, scope: ['src/'] }],
+  batches: [{ id: 'A', invariants: ['C1'], acceptance: ['node -e "process.exit(0)"'], requireMutation: false, scope: ['src/'] }],
 })
 assert.equal(campaign.baseBranch, 'feat/base')
 assert.equal(git(ROOT, 'branch', '--show-current').trim(), 'main')

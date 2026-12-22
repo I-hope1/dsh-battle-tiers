@@ -26,9 +26,10 @@ git(ROOT, 'commit', '-m', 'chore: fixture')
 const campaign = await core.initCampaign(ROOT, {
   goal: '机械门禁',
   invariants: [{ id: 'C1', statement: '一' }],
+  entrypoints: [],
   batches: [
-    { id: 'A', acceptance: ['node -e "process.exit(0)"'], requireMutation: false, scope: ['src/', 'test/'] },
-    { id: 'P', exclusive: true, test_paths: ['test/'], acceptance: ['node -e "process.exit(0)"'], requireMutation: false, scope: ['src/'] },
+    { id: 'A', invariants: ['C1'], acceptance: ['node -e "process.exit(0)"'], requireMutation: false, scope: ['src/', 'test/'] },
+    { id: 'P', invariants: ['C1'], exclusive: true, test_paths: ['test/'], acceptance: ['node -e "process.exit(0)"'], requireMutation: false, scope: ['src/'] },
   ],
 })
 assert.equal(campaign.batches.find((batch) => batch.id === 'P').exclusive, true)

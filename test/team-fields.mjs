@@ -28,6 +28,7 @@ git(ROOT, 'commit', '-m', 'chore: fixture')
 const campaign = await core.initCampaign(ROOT, {
   goal: '团队成员字段',
   invariants: [],
+  entrypoints: [],
   batches: [{ id: 'A', title: '演示', acceptance: ['node -e "process.exit(0)"'], requireMutation: false }],
 })
 assert.equal(campaign.batches[0].teamMember, null, '新批次默认无 teamMember')

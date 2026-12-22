@@ -15,12 +15,12 @@
 
 ## 1. 安装（推荐：DSH 内 install_bundle）
 
-把 `dsh-battle-tiers-0.9.0.tgz` 放到本机任意路径，然后：
+把 `dsh-battle-tiers-0.10.0.tgz` 放到本机任意路径，然后：
 
 ```text
 plugin_manager(
   action = "install_bundle",
-  target = "<绝对路径>/dsh-battle-tiers-0.9.0.tgz"
+  target = "<绝对路径>/dsh-battle-tiers-0.10.0.tgz"
 )
 ```
 
@@ -31,7 +31,7 @@ plugin_manager(
 
 ```bash
 # 1) 装进 web profile（pnpm add）
-dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.9.0.tgz"
+dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.10.0.tgz"
 
 # 2) 选中组合包：编辑 ~/.dsh/profiles/web/package.json
 #    在 dsh.profile.bundles 数组里加入 "@dsh-external/dsh-battle-tiers"
@@ -46,7 +46,7 @@ dsh web
 
 ```bash
 mkdir -p ~/dsh-plugins
-tar -xzf dsh-battle-tiers-0.9.0.tgz -C ~/dsh-plugins
+tar -xzf dsh-battle-tiers-0.10.0.tgz -C ~/dsh-plugins
 # 解压得到 ~/dsh-plugins/package/
 ```
 
@@ -88,9 +88,10 @@ battle_tiers_info
 battle_init(
   goal: "修复 X 并锁定不变量",
   invariants: [{ id: "C1", statement: "..." }],
+  entrypoints: [{ id: "EP1", statement: "公开 API /x" }],   // 必填；没有就传 []
   batches: [
     { id: "A", coupling: "low", scope: ["src/x/"],
-      acceptance: ["npm test -- x"], invariants: ["C1"] }
+      acceptance: ["npm test -- x"], invariants: ["C1"], entrypoints: ["EP1"] }
   ]
 )
 # 再用 subagent 把战役 id 交给 battle-lead（或直接切副指挥官会话继续）
@@ -98,7 +99,8 @@ battle_init(
 
 副指挥官流程：`battle_status` → `battle_brief` → `battle_dispatch(spawn:true)` →
 `battle_probe` / `battle_mutation` → `battle_merge(integration:true, union_cmd:"...")` →
-`battle_report(accepted_debt:[...])` → `battle_audit` → `battle_seal`。
+`battle_report(accepted_debt:[{text:"...", contract_impact:"none"}])` → `battle_audit` → `battle_seal`。
+公开入口验证用 `battle_probe(..., entrypoints:["EP1"])` 打标签。
 
 ## 6. 卸载 / 升级
 
@@ -130,14 +132,26 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
 - **PR 流程**：当前 `battle_merge` 面向本地基线合流；GitHub PR 流程（集成分支 + 远端 CI + 主干干净）
   尚未内置 `pr_mode`，需要人工在集成分支上 push/开 PR。
 - 所有 `battle_*` 工具只在 Host 侧注册：没有 UI 面板；Web 的「智能体团队」面板可看成员与共享任务。
-- 同一战役内的并发写没有跨进程锁（由 lead 串行化）；不同战役/仓库互不影响。
+- 同一战役内：证据为独立 item 文件（并发写不丢记录），`campaign.json` 有跨进程锁；但两个会话同时改同一批次状态仍按后写者生效，lead 应串行操作。不同战役/仓库互不影响。
 - 探针环境：Windows 默认 cmd；需要 bash 语义时在 `battle_init` 批次里设 `shell:"bash"`，
   Java/Gradle 项目可加 `command_prefix` 与 `env`（见 README）。
+
+## 7.1 升级到 0.10.0：需求覆盖门禁
+
+- 新战役（contract v2）**必须**在 `battle_init` 显式传 `entrypoints`（无公开入口传 []），并把每个不变量/公开入口分配到批次；
+  否则 init 直接拒绝。审计新增 `INVARIANT_UNASSIGNED / ENTRYPOINT_UNASSIGNED / ENTRYPOINT_UNVERIFIED /
+  DEBT_UNCLASSIFIED / DEBT_VIOLATES_CONTRACT` 阻断项。
+- 公开入口验证：`battle_probe(..., entrypoints:["EP1"])` 的通过探针才算验证。
+- 挂账债务改成对象：`{text, contract_impact:"none"|"violates", invariants?, entrypoints?}`；
+  触及不变量/入口、违约措辞或 violates 会被阻断。旧版字符串债务可用
+  `battle_report(accepted_debt:[...], replace_accepted_debt:true)` 迁移。
+- 旧战役（0.10.0 之前创建，contract v1）**不追溯阻断公开入口**（只发 legacy 警告）；不变量未分配、
+  旧债务里的契约引用/违约措辞仍会阻断。建议新战役重新 `battle_init` 建立 v2 契约。
 
 ## 8. 文件清单
 
 ```text
-dsh-battle-tiers-0.9.0.tgz   # 本安装包（npm tarball）
+dsh-battle-tiers-0.10.0.tgz   # 本安装包（npm tarball）
 INSTALL.md                   # 本文件
 SHA256SUMS                   # 校验和
 ```

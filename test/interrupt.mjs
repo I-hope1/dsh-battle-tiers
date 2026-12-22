@@ -53,7 +53,8 @@ console.log('✓ 超时/中断杀整棵进程树（孙进程占 stdout 也能快
 const campaign = await core.initCampaign(ROOT, {
   goal: '中断回归',
   invariants: [{ id: 'C8', statement: '并发安全' }],
-  batches: [{ id: 'E', acceptance: ['node -e "process.exit(0)"'], requireMutation: true, scope: ['src/', 'run.mjs'] }],
+  entrypoints: [],
+  batches: [{ id: 'E', invariants: ['C8'], acceptance: ['node -e "process.exit(0)"'], requireMutation: true, scope: ['src/', 'run.mjs'] }],
 })
 const dispatched = await core.dispatchBatches(ROOT, campaign, ['E'])
 assert.equal(dispatched[0].ok, true, JSON.stringify(dispatched))
@@ -107,7 +108,8 @@ const ROOT2 = freshRepo('.interrupt-merge-repo')
 const campaign2 = await core.initCampaign(ROOT2, {
   goal: '合流中断',
   invariants: [{ id: 'C1', statement: '一' }],
-  batches: [{ id: 'A', acceptance: ['node slow.cjs'], requireMutation: false, scope: ['slow.cjs', 'src/'] }],
+  entrypoints: [],
+  batches: [{ id: 'A', invariants: ['C1'], acceptance: ['node slow.cjs'], requireMutation: false, scope: ['slow.cjs', 'src/'] }],
 })
 const dispatched2 = await core.dispatchBatches(ROOT2, campaign2, ['A'])
 assert.equal(dispatched2[0].ok, true, JSON.stringify(dispatched2))

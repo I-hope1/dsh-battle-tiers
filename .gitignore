@@ -13,3 +13,10 @@ dist/
 .terminal-recon-repo/
 .terminal-stale-repo/
 *.log
+.background-repo/
+.concurrency-repo/
+.guards-repo/
+.interrupt-repo/
+.interrupt-merge-repo/
+.merge-target-repo/
+.requirements-repo/

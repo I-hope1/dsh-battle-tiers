@@ -27,12 +27,13 @@ writeFileSync(join(ROOT, 'README.md'), 'multi campaign fixture\n')
 git(ROOT, 'add', '-A')
 git(ROOT, 'commit', '-m', 'chore: fixture')
 
-const batchSpec = (id) => ({
+const batchSpec = (id, invariants) => ({
   id,
   title: `批次 ${id}`,
   coupling: 'low',
   scope: id === 'A' ? ['notes/a/'] : ['notes/b/'],
   acceptance: ['node -e "process.exit(0)"'],
+  invariants,
   requireMutation: false,
 })
 
@@ -40,14 +41,16 @@ const batchSpec = (id) => ({
 const c1 = await core.initCampaign(ROOT, {
   goal: '并行战役 1',
   invariants: [{ id: 'C1', statement: '一' }],
-  batches: [batchSpec('A')],
+  entrypoints: [],
+  batches: [batchSpec('A', ['C1'])],
 })
 assert.equal(core.currentCampaignId(ROOT), c1.id)
 
 const c2 = await core.initCampaign(ROOT, {
   goal: '并行战役 2',
   invariants: [{ id: 'C2', statement: '二' }],
-  batches: [batchSpec('A')],
+  entrypoints: [],
+  batches: [batchSpec('A', ['C2'])],
   force: true,
 })
 assert.notEqual(c1.id, c2.id)

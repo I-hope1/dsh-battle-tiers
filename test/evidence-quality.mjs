@@ -62,6 +62,7 @@ console.log('✓ 分类器：127 / not recognized / banner-only / 正常输出')
 const campaign = await core.initCampaign(ROOT, {
   goal: '验证 fail-closed 证据质量',
   invariants: [{ id: 'C1', statement: 'add 返回正确和' }],
+  entrypoints: [],
   batches: [{
     id: 'A',
     title: '证据质量批次',
