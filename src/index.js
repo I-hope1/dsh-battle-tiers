@@ -283,7 +283,7 @@ export function apply(ctx, config) {
         `战役已建立: ${campaign.id}`,
         core.campaignSummary(repo, campaign),
         '',
-        '下一步: 用 subagent 把「战役 id + 批次战术要求」交给副指挥官（battle-lead 预设），不要亲自改代码。',
+        '下一步: 用 battle_delegate 把「战役 id + 批次战术要求」交给副指挥官（battle-lead 预设），不要亲自改代码。',
       ].join('\n')
     },
   })
