@@ -341,6 +341,18 @@ battle_audit(campaign="20261110151719-745f")
 5. 战报新增 **§3.1 不变量覆盖矩阵**（含分配批次列）、**§3.2 公开入口验证矩阵**、§5.1 债务分类；
    缺口清单同步显示未分配/未验证/违反契约项。审计 JSON 增加 `coverage` 字段。
 
+### ID 列表写法（0.10.2）
+
+`invariants` / `entrypoints` 这类 **id 列表**参数现在都接受三种写法：
+
+- 数组：`["C5","C6"]`
+- JSON 数组字符串：`'["C5","C6"]'`
+- **逗号分隔字符串：`"C5,C6"`**（也接受中文逗号 `C5，C6`、分号 `C5; C6`、换行，单个 id `"C5"` 也行）
+
+适用位置：`battle_init` 的 `batches[].invariants` / `batches[].entrypoints`；`battle_probe` 的
+`invariants` / `entrypoints`；`battle_mutation` 的 `invariants`；`battle_merge` 的 `union_invariants`；
+`accepted_debt` 对象里的 `invariants` / `entrypoints`。解析失败仍 fail-closed 并给出可操作报错。
+
 ### 主指挥官委派与团队优先（0.10.1）
 
 - **主指挥官不再挂通用 `subagent`（“创建子智能体”）**：battle-commander 预设的 `tool-subagent` 行已移除；

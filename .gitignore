@@ -21,3 +21,4 @@ dist/
 .merge-target-repo/
 .requirements-repo/
 .delegation-repo/
+.idlist-repo/

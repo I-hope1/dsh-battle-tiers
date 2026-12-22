@@ -15,12 +15,12 @@
 
 ## 1. 安装（推荐：DSH 内 install_bundle）
 
-把 `dsh-battle-tiers-0.10.1.tgz` 放到本机任意路径，然后：
+把 `dsh-battle-tiers-0.10.2.tgz` 放到本机任意路径，然后：
 
 ```text
 plugin_manager(
   action = "install_bundle",
-  target = "<绝对路径>/dsh-battle-tiers-0.10.1.tgz"
+  target = "<绝对路径>/dsh-battle-tiers-0.10.2.tgz"
 )
 ```
 
@@ -31,7 +31,7 @@ plugin_manager(
 
 ```bash
 # 1) 装进 web profile（pnpm add）
-dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.10.1.tgz"
+dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.10.2.tgz"
 
 # 2) 选中组合包：编辑 ~/.dsh/profiles/web/package.json
 #    在 dsh.profile.bundles 数组里加入 "@dsh-external/dsh-battle-tiers"
@@ -46,7 +46,7 @@ dsh web
 
 ```bash
 mkdir -p ~/dsh-plugins
-tar -xzf dsh-battle-tiers-0.10.1.tgz -C ~/dsh-plugins
+tar -xzf dsh-battle-tiers-0.10.2.tgz -C ~/dsh-plugins
 # 解压得到 ~/dsh-plugins/package/
 ```
 
@@ -138,6 +138,11 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
 - 探针环境：Windows 默认 cmd；需要 bash 语义时在 `battle_init` 批次里设 `shell:"bash"`，
   Java/Gradle 项目可加 `command_prefix` 与 `env`（见 README）。
 
+## 7.0 小技巧：id 列表可写逗号字符串
+
+`invariants` / `entrypoints` 参数接受 `"C5,C6"`、`"EP1,EP2"` 这种逗号分隔字符串（也接受中文逗号/分号）；
+`battle_init` 批次、`battle_probe`、`battle_mutation`、`battle_merge(union_invariants)`、`accepted_debt` 都适用。
+
 ## 7.1 升级到 0.10.0：需求覆盖门禁
 
 - 新战役（contract v2）**必须**在 `battle_init` 显式传 `entrypoints`（无公开入口传 []），并把每个不变量/公开入口分配到批次；
@@ -153,7 +158,7 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
 ## 8. 文件清单
 
 ```text
-dsh-battle-tiers-0.10.1.tgz   # 本安装包（npm tarball）
+dsh-battle-tiers-0.10.2.tgz   # 本安装包（npm tarball）
 INSTALL.md                   # 本文件
 SHA256SUMS                   # 校验和
 ```
