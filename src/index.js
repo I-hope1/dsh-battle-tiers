@@ -14,6 +14,7 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import * as core from './core.js'
+import { resolveJobs, runWithBackground } from './background.js'
 import { PRESETS } from './prompts.js'
 
 export const name = 'dsh-battle-tiers'
@@ -28,6 +29,8 @@ export const Config = z.object({
   registerPresets: z.boolean().default(true),
   /** 批次执行者派发方式：auto（优先团队成员）/ team / subagent。 */
   dispatchMode: z.string().default('auto'),
+  /** 探针/变异/合流的前台等待上限（毫秒）；超时自动转后台 job。0 = 不自动转后台（仍可用 background:true 立即后台）。 */
+  backgroundAfterMs: z.number().default(120_000),
 })
 
 function makeLogger() {
@@ -128,6 +131,28 @@ export function apply(ctx, config) {
   const teamService = () => {
     try { return ctx.get('agentTeams') } catch { return undefined }
   }
+
+  /** DSH jobs 服务（可选）：存在时长操作超时转后台 job，可 job_output / job_kill。 */
+  // 用可选 inject 持有服务：jobs 晚于本插件加载/重载时也能拿到；不存在则退化为前台。
+  let jobsRegistry = null
+  try {
+    ctx.inject(['jobs'], (jobCtx) => {
+      jobsRegistry = jobCtx.jobs ?? (typeof jobCtx.get === 'function' ? jobCtx.get('jobs') : undefined) ?? null
+      jobCtx.effect(() => () => { jobsRegistry = null })
+    })
+  } catch { /* 无 jobs 服务：保持前台 */ }
+  const jobsService = () => jobsRegistry ?? resolveJobs(ctx)
+
+  /** 透传 exec.signal + jobs，用于探针/变异/合流统一后台化。 */
+  const runBackgrounded = (args, exec, kind, label, operation) => runWithBackground({
+    jobs: jobsService(),
+    exec,
+    kind,
+    label,
+    backgroundAfterMs: args.background_after_ms ?? config.backgroundAfterMs,
+    forceBackground: args.background === true,
+    operation,
+  })
 
   const register = (definition) => ctx.effect(
     () => ctx.tools.register(defineTool(definition)),
@@ -530,7 +555,9 @@ export function apply(ctx, config) {
         description: '本证据覆盖的不变量 id；也接受 JSON 字符串',
       },
       expect_exit: { type: 'number', description: '期望退出码，默认 0' },
-      timeout_ms: { type: 'number', description: '超时毫秒，默认 600000' },
+      timeout_ms: { type: 'number', description: '命令总超时毫秒（超时杀整棵进程树并记 TIMEOUT_EVIDENCE），默认 600000' },
+      background: { type: 'boolean', description: '立即转后台 job（需宿主有 jobs 服务）；用 job_output 查看、job_kill 中断' },
+      background_after_ms: { type: 'number', description: '前台等待上限毫秒，超过自动转后台；0=不自动转；缺省用配置 backgroundAfterMs（默认 120000）' },
       shell: { type: 'string', description: 'bash | sh | pwsh | cmd；缺省用批次 shell，再缺省用系统 shell' },
       env: {
         oneOf: [
@@ -549,22 +576,31 @@ export function apply(ctx, config) {
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
       const campaign = load(repo, args.campaign)
-      const { record } = await core.runProbe(repo, campaign, {
-        cmd: args.cmd,
-        batch: args.batch,
-        cwd: args.cwd,
-        label: args.label,
-        invariants: asJsonShape(args.invariants, 'invariants'),
-        expectExit: args.expect_exit,
-        timeoutMs: args.timeout_ms ?? probeTimeoutMs,
-        shell: args.shell ?? (shell || undefined),
-        env: asJsonShape(args.env, 'env', 'object'),
-        fresh: args.fresh === true,
-        baseline: args.baseline === true,
-        note: args.note,
-        signal: exec.signal,
-      })
-      return core.probeText(record)
+      const outcome = await runBackgrounded(
+        args,
+        exec,
+        'battle-probe',
+        `probe ${args.batch ?? '-'} ${args.label ?? ''} ${args.cmd ?? ''}`.trim(),
+        async (signal) => {
+          const { record } = await core.runProbe(repo, campaign, {
+            cmd: args.cmd,
+            batch: args.batch,
+            cwd: args.cwd,
+            label: args.label,
+            invariants: asJsonShape(args.invariants, 'invariants'),
+            expectExit: args.expect_exit,
+            timeoutMs: args.timeout_ms ?? probeTimeoutMs,
+            shell: args.shell ?? (shell || undefined),
+            env: asJsonShape(args.env, 'env', 'object'),
+            fresh: args.fresh === true,
+            baseline: args.baseline === true,
+            note: args.note,
+            signal,
+          })
+          return { text: core.probeText(record), detail: `${record.id} exit=${record.exitCode ?? '-'} ${record.pass ? 'PASS' : (record.timedOut ? 'TIMEOUT' : 'FAIL')}` }
+        },
+      )
+      return outcome.text
     },
   })
 
@@ -610,7 +646,9 @@ export function apply(ctx, config) {
       },
       base_commit: { type: 'string', description: '对比基线；缺省用批次 baseCommit' },
       combine: { type: 'boolean', description: 'logic 变异的多个改写是否合并成一次 trial（默认 false：每个改写独立 trial，全部击杀才算击杀）' },
-      timeout_ms: { type: 'number' },
+      timeout_ms: { type: 'number', description: '每条命令的总超时毫秒（超时杀整棵进程树），默认 600000' },
+      background: { type: 'boolean', description: '立即转后台 job（需宿主有 jobs 服务）；用 job_output 查看、job_kill 中断' },
+      background_after_ms: { type: 'number', description: '前台等待上限毫秒，超过自动转后台；0=不自动转；缺省用配置 backgroundAfterMs（默认 120000）' },
       shell: { type: 'string', description: '缺省用批次 shell，再缺省用系统 shell' },
       env: {
         oneOf: [
@@ -627,23 +665,32 @@ export function apply(ctx, config) {
     async execute(args, exec) {
       const repo = await resolveRepo(args, exec)
       const campaign = load(repo, args.campaign)
-      const { record } = await core.runMutation(repo, campaign, {
-        batch: args.batch,
-        testCmd: args.test_cmd,
-        strategy: args.strategy,
-        mutations: asJsonShape(args.mutations, 'mutations'),
-        patch: args.patch,
-        invariants: asJsonShape(args.invariants, 'invariants'),
-        paths: asJsonShape(args.paths, 'paths'),
-        baseCommit: args.base_commit,
-        combine: args.combine === true,
-        timeoutMs: args.timeout_ms ?? probeTimeoutMs,
-        shell: args.shell ?? (shell || undefined),
-        env: asJsonShape(args.env, 'env', 'object'),
-        note: args.note,
-        signal: exec.signal,
-      })
-      return core.mutationText(record)
+      const outcome = await runBackgrounded(
+        args,
+        exec,
+        'battle-mutation',
+        `mutation ${args.batch ?? '-'} ${args.test_cmd ?? ''}`.trim(),
+        async (signal) => {
+          const { record } = await core.runMutation(repo, campaign, {
+            batch: args.batch,
+            testCmd: args.test_cmd,
+            strategy: args.strategy,
+            mutations: asJsonShape(args.mutations, 'mutations'),
+            patch: args.patch,
+            invariants: asJsonShape(args.invariants, 'invariants'),
+            paths: asJsonShape(args.paths, 'paths'),
+            baseCommit: args.base_commit,
+            combine: args.combine === true,
+            timeoutMs: args.timeout_ms ?? probeTimeoutMs,
+            shell: args.shell ?? (shell || undefined),
+            env: asJsonShape(args.env, 'env', 'object'),
+            note: args.note,
+            signal,
+          })
+          return { text: core.mutationText(record), detail: `${record.id} ${record.verdict} (${record.killedCount ?? 0}/${record.trialCount ?? 0})` }
+        },
+      )
+      return outcome.text
     },
   })
 
@@ -670,6 +717,8 @@ export function apply(ctx, config) {
         description: 'union 全量证据覆盖的不变量 id；也接受 JSON 字符串',
       },
       union_label: { type: 'string', description: 'union 证据标签，默认 integration-union-full' },
+      background: { type: 'boolean', description: '立即转后台 job（需宿主有 jobs 服务）；用 job_output 查看、job_kill 中断' },
+      background_after_ms: { type: 'number', description: '前台等待上限毫秒，超过自动转后台；0=不自动转；缺省用配置 backgroundAfterMs（默认 120000）' },
       repo: { type: 'string' },
     },
     output: textOutput,
@@ -677,24 +726,35 @@ export function apply(ctx, config) {
       const repo = await resolveRepo(args, exec)
       assertMainRepoCaller(exec, 'battle_merge')
       const campaign = load(repo, args.campaign)
-      const results = await core.mergeTrain(repo, campaign, asJsonShape(args.batches, 'batches'), {
-        integration: args.integration === true,
-        unionCmd: args.union_cmd,
-        unionInvariants: asJsonShape(args.union_invariants, 'union_invariants'),
-        unionLabel: args.union_label,
-      })
-      const lines = ['## 合流结果']
-      for (const item of results) {
-        const label = item.batchId === 'target'
-          ? `合并目标 ${item.target ?? campaign.baseBranch}`
-          : item.batchId === 'union' ? 'union 集成门禁' : item.batchId
-        lines.push(item.ok
-          ? `- ${label}: ✓ ${item.stage ?? 'merge'} (${item.commit})${item.method ? ` · ${item.method}` : ''}${item.unionEvidence ? ` · union 证据 ${item.unionEvidence}` : ''}`
-          : `- ${label}: ✗ ${item.stage}${item.commit ? ` @ ${item.commit}` : ''}${item.error ? ` — ${item.error}` : ''}${item.failedEvidence ? ` · 失败证据 ${item.failedEvidence}` : ''}`)
-      }
-      const failed = results.find((item) => !item.ok)
-      lines.push('', failed ? '合流已停止：主分支/基线分支保持原状；先处理失败批次/验收/union，再重试。' : '全部批次已合流；integration 模式只更新基线分支，主工作树未被切换。请 battle_report 生成战报。')
-      return lines.join('\n')
+      const requested = asJsonShape(args.batches, 'batches')
+      const outcome = await runBackgrounded(
+        args,
+        exec,
+        'battle-merge',
+        `merge ${campaign.id} ${(requested ?? []).join(',') || '(pending)'}`,
+        async (signal) => {
+          const results = await core.mergeTrain(repo, campaign, requested, {
+            integration: args.integration === true,
+            unionCmd: args.union_cmd,
+            unionInvariants: asJsonShape(args.union_invariants, 'union_invariants'),
+            unionLabel: args.union_label,
+            signal,
+          })
+          const lines = ['## 合流结果']
+          for (const item of results) {
+            const label = item.batchId === 'target'
+              ? `合并目标 ${item.target ?? campaign.baseBranch}`
+              : item.batchId === 'union' ? 'union 集成门禁' : item.batchId
+            lines.push(item.ok
+              ? `- ${label}: ✓ ${item.stage ?? 'merge'} (${item.commit})${item.method ? ` · ${item.method}` : ''}${item.unionEvidence ? ` · union 证据 ${item.unionEvidence}` : ''}`
+              : `- ${label}: ✗ ${item.stage}${item.commit ? ` @ ${item.commit}` : ''}${item.error ? ` — ${item.error}` : ''}${item.failedEvidence ? ` · 失败证据 ${item.failedEvidence}` : ''}`)
+          }
+          const failed = results.find((item) => !item.ok)
+          lines.push('', failed ? '合流已停止：主分支/基线分支保持原状；先处理失败批次/验收/union，再重试。' : '全部批次已合流；integration 模式只更新基线分支，主工作树未被切换。请 battle_report 生成战报。')
+          return { text: lines.join('\n'), detail: failed ? `failed at ${failed.stage}` : 'merged' }
+        },
+      )
+      return outcome.text
     },
   })
 

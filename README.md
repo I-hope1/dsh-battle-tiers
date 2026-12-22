@@ -234,7 +234,7 @@ battle_audit(campaign="20261110151719-745f")
 | `battle_status` | 读战役状态/缺口 | `repo?` | markdown 摘要 |
 | `battle_brief` | 生成战术指令包 | `batch`, `repo?` | BRIEF 全文 + 路径 |
 | `battle_dispatch` | 建 worktree + 分支 + BRIEF；spawn 时拉起 **durable Team 成员**（无 Team 服务回退子代理），并自动建共享任务 | `batch`/`batches[]`, `spawn=true`, `mode?(auto/team/subagent)`, `base?` | 分支/worktree/成员名/任务 id |
-| `battle_probe` | 运行探针、记账 | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `baseline?`, `timeout_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（TERMINAL / BASELINE / harness-error / stale / dirty）/ 日志路径 |
+| `battle_probe` | 运行探针、记账；超时自动转后台 job | `cmd`, `batch?`, `cwd?`, `invariants?`, `expect_exit?`, `baseline?`, `timeout_ms?`, `background?`, `background_after_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（TERMINAL / BASELINE / harness-error / stale / dirty）/ 日志路径 / job id |
 | `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写或 unified diff 补丁，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（`{path,find,replace}` 或 `{patch|patchFile}`）, `patch?`（单条 diff/补丁文件路径）, `combine?`, `paths[]`（revert，仅实现文件）, `invariants?`, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 不变量锚点 / 恢复校验 |
 | `battle_merge` | 梯队合流 + 逐批验收；integration 模式先集成验证再更新基线分支（不要求主工作树切分支） | `batches[]?`, `integration?`, `union_cmd?`, `union_invariants?`, `union_label?` | 每批 merge commit / union 证据 / 失败点 |
 | `battle_report` | 生成 `docs(status)` 战报 | `accepted_debt[]?`, `repo?`, `write?` | 压缩战报 markdown（§2.1 口径 / §3.1 变异锚点 / §5.1 挂账债务） |
@@ -316,6 +316,21 @@ battle_audit(campaign="20261110151719-745f")
   主工作树就在基线分支 → `merge --ff-only`；主工作树在 main、基线是 `feat/x` → 在对应 worktree FF
   或 CAS `update-ref`，**主工作树不切换**；失败时基线分支保持原状，避免“先合 main 再补全量”的裸奔窗口。
   直接模式（无 `integration`）仍要求主工作树在基线分支。
+
+### 中断与后台化（0.9.0）
+
+- **命令超时/取消杀整棵进程树**：POSIX 下子进程以独立进程组启动，超时或取消时 `SIGKILL` 整个进程组
+  （Windows 用 `taskkill /T /F`）。修复 ./run-tests.sh / gradle / java 派生进程占住 stdout 导致
+  “超时也不返回、取消也无效、一卡 30 分钟”的问题。
+- **可中断**：`battle_probe / battle_mutation / battle_merge` 都透传工具调用的 `AbortSignal`；
+  取消/点停止会终止当前命令。变异运行中取消：不判击杀、自动恢复工作区（`aborted: true / verdict: inconclusive`），
+  合流验收中取消：主工作树/基线保持原状（`stage: acceptance`/aborted 失败返回）。
+- **自动转后台**：前台最多等 `backgroundAfterMs`（默认 120000ms，可在插件配置里改），
+  仍未完成则转入 DSH 后台 job 并返回 job id；之后用内置 `job_output` 查看、`job_kill` 中断。
+  也可直接传 `background: true` 立即转后台；传 `background_after_ms` 覆盖本次等待上限（0=不自动转）。
+  后台完成后证据仍会自动写入台账，完成通知会回到会话；宿主没有 jobs 服务时自动退化为前台。
+- 注意：`timeout_ms` 仍是命令总超时（超时杀树并记 TIMEOUT_EVIDENCE / 变异 inconclusive），
+  转后台不会重置它；长测试请同时调大 `timeout_ms`（或拆分命令）。
 
 ### 并发安全与机械门禁（0.8.0）
 
