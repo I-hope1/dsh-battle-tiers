@@ -43,7 +43,7 @@ sequenceDiagram
 
     Me->>C: 阶段目标（人类意图）
     C->>G: battle_init（不变量 C1~C5 / 批次 A/B/C / 验收）
-    C->>L: subagent 下战役 id + 战术要求
+    C->>L: battle_delegate 派副指挥官（battle-lead 独立预设）
     activate L
     L->>G: battle_status / battle_brief
     alt 低耦合批次
@@ -76,7 +76,7 @@ sequenceDiagram
 - **可计数**：每个批次自动创建一条共享任务（`team_task_* `，带 `write_scopes`），成员名与任务 id 记录在
   `campaign.json` 的 `teamMember` / `teamTaskId`，`battle_status` 的“子代理”列显示 `team:<name>`；
 - **可回退**：没有 Team 服务（或 `mode:"subagent"`）时退回 `battle-worker` 子代理，行为与旧版一致；
-- **角色边界**：主指挥官 → 副指挥官仍走 `subagent`（副指挥官需要独立 `battle-lead` 预设，不能靠 teammate 继承）；
+- **角色边界**：主指挥官 → 副指挥官走 `battle_delegate`（固定 `battle-lead` 独立预设；通用 `subagent` 已从主指挥官预设移除）。DSH 0.2.2 的 teammate 只能继承调用者预设，不能指定 `battle-lead`，所以主指挥官层不能改用 `spawn_teammate`；「智能体团队优先」发生在副指挥官 → 批次执行者。
   副指挥官 → 批次执行者走 Team。teammate 会继承派发者的工具组合，因此派发提示词会明确写死
   “只在自己的 worktree 绝对路径内工作、不派发、不合流”。
 
@@ -100,7 +100,7 @@ DSH Agent Team 的 roster 是**只增不减**的：teammate 名字永久、失�
 
 | 预设 id | 角色 | 工具（预设内） | 说明 |
 |---|---|---|---|
-| `battle-commander` | 主指挥官 | persona + compaction + `subagent`(默认 child = battle-lead) + `ask_user` + `todo` | **无 `read`/`write`/`bash`/`grep`**，源码防火墙是物理的 |
+| `battle-commander` | 主指挥官 | persona + compaction + `battle_delegate`（唯一委派入口，固定 battle-lead 预设） + `ask_user` + `todo` | **无 `read`/`write`/`bash`/`grep`、无通用 `subagent`**，源码防火墙与委派链是物理的 |
 | `battle-lead` | 副指挥官 | persona + compaction + fs/fs-search + bash/pwsh + jobs + todo + `subagent`(默认 child = battle-worker) + skill | 读全量源码/日志，决定派发或单刷 |
 | `battle-worker` | 子代理 | persona + compaction + fs/fs-search + bash/pwsh + todo | 在 worktree 内执行单一批次，不派发、不合流 |
 
@@ -193,7 +193,7 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
    )
    ```
 
-3. 主指挥官用 `subagent` 把战役 id 交给副指挥官（默认 child 预设 `battle-lead`）。
+3. 主指挥官用 `battle_delegate` 把战役 id 交给副指挥官（固定 `battle-lead` 预设；主指挥官预设已移除通用“创建子智能体”/`subagent` 工具）。主指挥官会要求副指挥官**优先使用智能体团队**（`battle_dispatch` 默认 durable teammate + 共享任务；`reuse:true` 复用；`battle_release` 释放）。
 4. 副指挥官：`battle_status` → `battle_brief` → `battle_dispatch(spawn: true)` 并行派发低耦合批次（执行者作为 Agent Team 成员 + 共享任务），
    高耦合批次亲自在 worktree 单刷；每个修复跑 `battle_probe`，关键修复跑 `battle_mutation`。
 5. 副指挥官：`battle_merge`（merge --no-ff + 逐批验收）→ `battle_report` 呈交战报。
@@ -234,7 +234,8 @@ battle_audit(campaign="20261110151719-745f")
 | `battle_init` | 建立战役、写 `.battle/campaign.json`；不变量/公开入口必须分配到批次 | `goal`, `invariants[]`, `entrypoints[]`（必填，可为 []）, `batches[]`（每批可带 `invariants` / `entrypoints` / `shell` / `env` / `command_prefix`）, `base_branch?`, `repo?` | 压缩状态 + 下一步 |
 | `battle_status` | 读战役状态/缺口 | `repo?` | markdown 摘要 |
 | `battle_brief` | 生成战术指令包 | `batch`, `repo?` | BRIEF 全文 + 路径 |
-| `battle_dispatch` | 建 worktree + 分支 + BRIEF；spawn 时拉起 **durable Team 成员**（无 Team 服务回退子代理），并自动建共享任务 | `batch`/`batches[]`, `spawn=true`, `mode?(auto/team/subagent)`, `base?` | 分支/worktree/成员名/任务 id |
+| `battle_delegate` | 主指挥官唯一委派入口：创建副指挥官（固定 `battle-lead` 预设的独立子代理）；要求其优先用智能体团队派发批次 | `campaign?`, `instruction?`, `repo?` | childId + 委派说明 |
+| `battle_dispatch` | 建 worktree + 分支 + BRIEF；spawn 时**优先拉起 durable Team 成员**（无 Team 服务或 `mode:subagent` 才回退子代理），并自动建共享任务 | `batch`/`batches[]`, `spawn=true`, `mode?(auto/team/reuse/subagent)`, `base?` | 分支/worktree/成员名/任务 id |
 | `battle_probe` | 运行探针、记账；超时自动转后台 job | `cmd`, `batch?`, `cwd?`, `invariants?`, `entrypoints?`（验证的公开入口 id）, `expect_exit?`, `baseline?`, `timeout_ms?`, `background?`, `background_after_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（TERMINAL / BASELINE / harness-error / stale / dirty）/ 日志路径 / job id |
 | `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写或 unified diff 补丁，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（`{path,find,replace}` 或 `{patch|patchFile}`）, `patch?`（单条 diff/补丁文件路径）, `combine?`, `paths[]`（revert，仅实现文件）, `invariants?`, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 不变量锚点 / 恢复校验 |
 | `battle_merge` | 梯队合流 + 逐批验收；integration 模式先集成验证再更新基线分支（不要求主工作树切分支） | `batches[]?`, `integration?`, `union_cmd?`, `union_invariants?`, `union_label?` | 每批 merge commit / union 证据 / 失败点 |
@@ -339,6 +340,17 @@ battle_audit(campaign="20261110151719-745f")
    但未分配不变量、以及旧债务里的契约引用/违约措辞仍会阻断。建议新战役用 `battle_init` 重建契约后开工。
 5. 战报新增 **§3.1 不变量覆盖矩阵**（含分配批次列）、**§3.2 公开入口验证矩阵**、§5.1 债务分类；
    缺口清单同步显示未分配/未验证/违反契约项。审计 JSON 增加 `coverage` 字段。
+
+### 主指挥官委派与团队优先（0.10.1）
+
+- **主指挥官不再挂通用 `subagent`（“创建子智能体”）**：battle-commander 预设的 `tool-subagent` 行已移除；
+  唯一委派入口是主指挥官专用工具 `battle_delegate`，它固定用 `battle-lead` 预设启动副指挥官（独立预设置子代理）。
+- **团队优先写进提示词**：主指挥官要求副指挥官派发低耦合批次时**优先创建/复用智能体团队**
+  （`battle_dispatch` 默认 durable teammate + 共享任务；`reuse:true` 复用 inactive 成员；`battle_release` 释放），
+  只有 Team 服务不可用或显式 `mode:"subagent"` 才回退子代理。
+- **为什么主指挥官不直接“创建队友”**：DSH 0.2.2 的 Agent Team teammate 只继承调用者预设，不能单独指定
+  `battle-lead`。在主指挥官会话里 `spawn_teammate` 只会得到一个同样没有文件/命令工具的盲态 agent，
+  无法承担副指挥官工作；因此主指挥官→副指挥官走 `battle_delegate`，Agent Team 优先发生在副指挥官→批次执行者。
 
 ### 中断与后台化（0.9.0）
 

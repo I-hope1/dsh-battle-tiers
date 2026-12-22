@@ -15,12 +15,12 @@
 
 ## 1. 安装（推荐：DSH 内 install_bundle）
 
-把 `dsh-battle-tiers-0.10.0.tgz` 放到本机任意路径，然后：
+把 `dsh-battle-tiers-0.10.1.tgz` 放到本机任意路径，然后：
 
 ```text
 plugin_manager(
   action = "install_bundle",
-  target = "<绝对路径>/dsh-battle-tiers-0.10.0.tgz"
+  target = "<绝对路径>/dsh-battle-tiers-0.10.1.tgz"
 )
 ```
 
@@ -31,7 +31,7 @@ plugin_manager(
 
 ```bash
 # 1) 装进 web profile（pnpm add）
-dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.10.0.tgz"
+dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.10.1.tgz"
 
 # 2) 选中组合包：编辑 ~/.dsh/profiles/web/package.json
 #    在 dsh.profile.bundles 数组里加入 "@dsh-external/dsh-battle-tiers"
@@ -46,7 +46,7 @@ dsh web
 
 ```bash
 mkdir -p ~/dsh-plugins
-tar -xzf dsh-battle-tiers-0.10.0.tgz -C ~/dsh-plugins
+tar -xzf dsh-battle-tiers-0.10.1.tgz -C ~/dsh-plugins
 # 解压得到 ~/dsh-plugins/package/
 ```
 
@@ -94,10 +94,12 @@ battle_init(
       acceptance: ["npm test -- x"], invariants: ["C1"], entrypoints: ["EP1"] }
   ]
 )
-# 再用 subagent 把战役 id 交给 battle-lead（或直接切副指挥官会话继续）
+# 再用 battle_delegate 把战役 id 交给 battle-lead（或直接切副指挥官会话继续）
 ```
 
-副指挥官流程：`battle_status` → `battle_brief` → `battle_dispatch(spawn:true)` →
+主指挥官委派：用 `battle_delegate`（唯一委派入口，固定 `battle-lead` 预设；通用 `subagent` 已从主指挥官预设移除）。
+
+副指挥官流程：`battle_status` → `battle_brief` → `battle_dispatch(spawn:true)`（优先 durable 智能体团队；`reuse:true` 复用）→
 `battle_probe` / `battle_mutation` → `battle_merge(integration:true, union_cmd:"...")` →
 `battle_report(accepted_debt:[{text:"...", contract_impact:"none"}])` → `battle_audit` → `battle_seal`。
 公开入口验证用 `battle_probe(..., entrypoints:["EP1"])` 打标签。
@@ -151,7 +153,7 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
 ## 8. 文件清单
 
 ```text
-dsh-battle-tiers-0.10.0.tgz   # 本安装包（npm tarball）
+dsh-battle-tiers-0.10.1.tgz   # 本安装包（npm tarball）
 INSTALL.md                   # 本文件
 SHA256SUMS                   # 校验和
 ```

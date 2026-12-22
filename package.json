@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/dsh-battle-tiers",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "三层异构指挥体系：人类 → 主指挥官（盲态）→ 副指挥官（Tech Lead）→ 子代理。批次/不变量契约、Git worktree 隔离派发、实证探针与变异检查、合流列车、战报与零信任审计",
   "type": "module",
   "main": "./lib/index.js",
@@ -36,7 +36,7 @@
   },
   "scripts": {
     "build": "bash scripts/build.sh",
-    "test": "node test/e2e.mjs && node test/regression.mjs && node test/mutation-additive.mjs && node test/mutation-patch.mjs && node test/evidence-quality.mjs && node test/concurrency.mjs && node test/background.mjs && node test/interrupt.mjs && node test/presets.mjs && node test/team-fields.mjs && node test/lenient-params.mjs && node test/multi-campaign.mjs && node test/terminal-recon.mjs && node test/guards.mjs && node test/merge-target.mjs && node test/requirements.mjs"
+    "test": "node test/e2e.mjs && node test/regression.mjs && node test/mutation-additive.mjs && node test/mutation-patch.mjs && node test/evidence-quality.mjs && node test/concurrency.mjs && node test/background.mjs && node test/interrupt.mjs && node test/presets.mjs && node test/delegation.mjs && node test/team-fields.mjs && node test/lenient-params.mjs && node test/multi-campaign.mjs && node test/terminal-recon.mjs && node test/guards.mjs && node test/merge-target.mjs && node test/requirements.mjs"
   },
   "engines": {
     "dsh": ">=0.2.1-rc <0.3.0-0",

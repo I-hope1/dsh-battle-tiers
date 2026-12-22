@@ -20,3 +20,4 @@ dist/
 .interrupt-merge-repo/
 .merge-target-repo/
 .requirements-repo/
+.delegation-repo/

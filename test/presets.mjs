@@ -70,6 +70,16 @@ const commanderIds = flatten(PRESETS.find((preset) => preset.id === 'battle-comm
 for (const forbidden of ['tool-fs', 'tool-fs-search', 'tool-bash', 'tool-pwsh', 'tool-jobs']) {
   assert.ok(!commanderIds.includes(forbidden), `主指挥官不应有 ${forbidden}（物理信息防火墙）`)
 }
-console.log('✓ battle-commander：无文件/命令工具（信息防火墙保持）')
+// 主指挥官不得挂通用 subagent（“创建子智能体”）；唯一委派入口是 battle_delegate，且提示词要求团队优先
+assert.ok(!commanderIds.includes('tool-subagent'), '主指挥官不应挂通用 subagent（已由 battle_delegate 替代）')
+const commanderPreset = PRESETS.find((preset) => preset.id === 'battle-commander')
+const commanderPersona = flatten(commanderPreset.plugins).find((row) => row.id === 'persona')
+assert.ok(commanderPersona?.config?.prefix, '缺少主指挥官 persona')
+assert.match(commanderPersona.config.prefix, /battle_delegate/)
+assert.match(commanderPersona.config.prefix, /智能体团队/)
+assert.match(commanderPersona.config.prefix, /团队优先/)
+const leadPersona = flatten(PRESETS.find((preset) => preset.id === 'battle-lead').plugins).find((row) => row.id === 'persona')
+assert.match(leadPersona.config.prefix, /团队优先/)
+console.log('✓ battle-commander：无文件/命令工具、无通用 subagent、提示词要求团队优先 + battle_delegate')
 
 console.log('\nPRESETS: ALL PASS')
