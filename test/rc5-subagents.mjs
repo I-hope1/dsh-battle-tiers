@@ -206,4 +206,36 @@ assert.doesNotMatch(infoOut, /读取失败/)
 assert.doesNotMatch(infoOut, /listMembers/)
 console.log('✓ battle_tiers_info：rc.5 roster 读取正常')
 
+// 7) 旧代 API（0.2.2-rc.1 一类）：也有 listDescendants，但仍有 drainChildren，startActivation 仍是嵌套 request
+{
+  const oldCaptured = []
+  const oldStarts = []
+  const oldCtx = {
+    tools: { register: (definition) => { oldCaptured.push(definition); return () => {} } },
+    agentPresets: { register: async () => () => {}, list: async () => [], composedPreset: () => 'battle-commander' },
+    workingDirectory: { get: () => ROOT, ensure: async () => ROOT },
+    subagents: {
+      startActivation: async (spec) => {
+        oldStarts.push(spec)
+        return { childId: 'old-child', result: Promise.resolve({}), dispose: async () => {} }
+      },
+      drainChildren: async () => {},
+      listDescendants: async () => [],
+    },
+    get: () => undefined,
+    effect: (fn) => { try { fn() } catch { /* 忽略 */ } return () => {} },
+    inject: () => {},
+    fiber: { state: 1 },
+  }
+  plugin.apply(oldCtx, { shell: '', probeTimeoutMs: 600000, registerPresets: false, dispatchMode: 'auto', backgroundAfterMs: 120000 })
+  const oldDelegate = oldCaptured.find((definition) => definition.name === 'battle_delegate')
+  const oldOut = await oldDelegate.execute({ campaign: campaign.id }, exec)
+  assert.equal(oldStarts.length, 1)
+  assert.ok(oldStarts[0].request, '旧代 API 必须继续传嵌套 request')
+  assert.equal(oldStarts[0].request.agentPreset, 'battle-lead')
+  assert.equal(oldStarts[0].parent, undefined, '旧代 API 不应把 parent 提到顶层')
+  assert.match(oldOut, /old-child/)
+}
+console.log('✓ 旧代 API 探测：有 listDescendants+drainChildren 时保持嵌套 request')
+
 console.log('\nRC5-SUBAGENTS: ALL PASS')
