@@ -1,11 +1,13 @@
 # dsh-battle-tiers — 三层异构指挥体系
 
 把「人类 → 主指挥官（盲态）→ 副指挥官（Tech Lead）→ 批次执行者（Agent Team 成员 / Worktree 隔离）」这套调度，
-做成了 **DSH 插件 + 三个可运行时注册的 Agent 预设 + 13 个 `battle_*` 工具**。
+做成了 **DSH 插件 + 三个可运行时注册的 Agent 预设 + 14 个 `battle_*` 工具**。
 
 它不只是提示词分层：**信息防火墙是物理的**（主指挥官预设不挂文件/命令工具），
 **反幻觉是机械的**（探针退出码 + 输出哈希 + 变异检查 + 零信任审计），
 **隔离是真的**（Git worktree / `agent/batch-*` 分支 / merge train）。
+
+> **DSH 0.2.2-rc.5 兼容（0.10.4-dsh022rc5.1）**：适配 subagent 激活改为扁平参数、Agent Team 成员=具名子代理的新 API；修复 `battle_delegate`、`battle_dispatch`、`battle_release`、`battle_tiers_info`。旧版 DSH（0.2.2-rc.1 一类）仍走兼容路径。
 
 ---
 
@@ -66,35 +68,28 @@ sequenceDiagram
     deactivate C
 ```
 
-### Agent Team 集成（可管理、可计数）
+### Agent Team 集成（成员=具名子代理）
 
-`battle_dispatch(spawn:true)` 在检测到 Agent Teams 服务时，通过 `agentTeams.spawnTeammate` 把批次执行者
-派成 **durable teammate**，而不是裸 subagent：
+DSH 0.2.2-rc.5 起 Agent Team 不再提供独立的 teammate 创建/名单 API：每个子代理本身即团队成员（具名子代理），
+Team 只负责共享任务板。插件按 subagent 服务形态自动探测，兼容新旧两代 DSH：
 
-- **计入成员**：出现在「智能体团队」面板的成员列表，`list_agents` 可见；
-- **可管理**：`send_message` 指挥 / 追问、`wait_agent` 等待、`interrupt_agent` 打断；
-- **可计数**：每个批次自动创建一条共享任务（`team_task_* `，带 `write_scopes`），成员名与任务 id 记录在
-  `campaign.json` 的 `teamMember` / `teamTaskId`，`battle_status` 的“子代理”列显示 `team:<name>`；
-- **可回退**：没有 Team 服务（或 `mode:"subagent"`）时退回 `battle-worker` 子代理，行为与旧版一致；
-- **角色边界**：主指挥官 → 副指挥官走 `battle_delegate`（固定 `battle-lead` 独立预设；通用 `subagent` 已从主指挥官预设移除）。DSH 0.2.2 的 teammate 只能继承调用者预设，不能指定 `battle-lead`，所以主指挥官层不能改用 `spawn_teammate`；「智能体团队优先」发生在副指挥官 → 批次执行者。
-  副指挥官 → 批次执行者走 Team。teammate 会继承派发者的工具组合，因此派发提示词会明确写死
-  “只在自己的 worktree 绝对路径内工作、不派发、不合流”。
-
-#### roster 只增不减（平台限制）与复用池
-
-DSH Agent Team 的 roster 是**只增不减**的：teammate 名字永久、失败成员也占名额，官方服务没有
-删除/退休 API；`interrupt_agent` 只停当前 turn，`send_message` 对 inactive 成员会冷恢复（反而更“活”），
-`maxMembers`（默认 16，本环境 profile 为 8）耗尽后无法再建成员。插件层提供三个应对：
-
-- **复用**：`battle_dispatch(reuse:true)`（或 `mode:"reuse"`）优先唤醒当前 Team 里 **inactive** 的 teammate
-  执行新批次，不新增 roster 行；成员名/任务复用，worktree/branch 仍按批次隔离。
-- **释放运行时**：`battle_release(member?)` 调 `subagents.drainChildren` 释放 inactive 成员的
-  Agent/内存（roster 行与名额仍保留），下次 `send_message` 会冷恢复；`battle_seal` 也会自动释放
-  本战役登记过的成员运行时。
-- **扩额**：长期项目在 profile 的 `@deepseek-ai/dsh-experimental-agent-team` 配置里调大 `maxMembers`；
-  或 `battle_dispatch(mode:"subagent")` 退回不进 roster 的子代理模式。
-
-`battle_tiers_info` / `battle_dispatch` 会报告当前 roster 人数与 inactive 数，方便判断是否需要复用/释放。
+- **新版 DSH（0.2.2-rc.5+）**：`battle_dispatch(spawn:true)` 用扁平 `SubagentActivationSpec` 启动**具名子代理**
+  （`name: batch-<id>`，冲突自动加后缀），预设固定为 `battle-worker`。根会话开启「Use Agent Teams」时同步创建
+  共享任务（带 `write_scopes`）并把 `owner` 设为成员 Session id；未开启时仍派发具名成员，只是不建共享任务。
+  成员名 / 任务 id / Session id 记录在 `campaign.json`（`teamMember` / `teamTaskId` / `spawnChildId`），
+  `battle_status` 显示 `team:<name>`。
+- **管理**：worker/lead 预设都挂载标准 subagent 控制工具（`list_agents` / `send_message` / `wait_agent` /
+  `interrupt_agent`）和 Agent Team 任务工具；worker 汇报时 `send_message` 的 `agent_id` 用副指挥官 Session id
+  （树根 `lead` 是主指挥官，不要发错）。
+- **复用**：`battle_dispatch(reuse:true)` 经 `listDescendants` 找 inactive 的直接子代理，用
+  `sendMessage(Session id)` 冷恢复复用，不新建 Activation 句柄。
+- **释放**：`battle_release(member?)` 仅能 `Activation.dispose()` 本宿主进程内由 `startActivation` 返回的成员；
+  重启前或冷恢复过的成员没有句柄，DSH 0.2.2-rc.5 已移除 `drainChildren` 与固定 roster 名额（容量由
+  `subagents.maxActiveSubagents` 控制），它们保留在 subagent catalog 中，随根会话关闭释放。
+- **旧版 DSH（0.2.2-rc.1 一类）**：检测到 `agentTeams.spawnTeammate` 时仍走旧的 durable teammate +
+  roster 复用/释放路径。
+- **角色边界**：主指挥官 → 副指挥官固定走 `battle_delegate`（`battle-lead` 预设；通用 `subagent` 已从主指挥官预设移除）；
+  副指挥官 → 批次执行者走 `battle_dispatch`。
 
 ### 三个预设
 
@@ -156,7 +151,7 @@ dev_inject_plugin D:/Projects/dsh-battle-tiers
 
 注入/装配完成后：
 
-- Host 工具：`battle_init` … `battle_seal`、`battle_invalidate`、`battle_release`、`battle_tiers_info`（13 个）
+- Host 工具：`battle_init` … `battle_seal`、`battle_invalidate`、`battle_release`、`battle_tiers_info`（14 个）
 - 运行时注册三个预设（模式选择器 / 设置 → Agent 预设 可见）
 - 卸载：`dev_uninject_plugin dsh-battle-tiers`
 
@@ -193,8 +188,8 @@ bash scripts/build.sh        # node --check + src → lib + 依赖 junction
    )
    ```
 
-3. 主指挥官用 `battle_delegate` 把战役 id 交给副指挥官（固定 `battle-lead` 预设；主指挥官预设已移除通用“创建子智能体”/`subagent` 工具）。主指挥官会要求副指挥官**优先使用智能体团队**（`battle_dispatch` 默认 durable teammate + 共享任务；`reuse:true` 复用；`battle_release` 释放）。
-4. 副指挥官：`battle_status` → `battle_brief` → `battle_dispatch(spawn: true)` 并行派发低耦合批次（执行者作为 Agent Team 成员 + 共享任务），
+3. 主指挥官用 `battle_delegate` 把战役 id 交给副指挥官（固定 `battle-lead` 预设；主指挥官预设已移除通用“创建子智能体”/`subagent` 工具）。主指挥官会要求副指挥官**优先使用智能体团队**（`battle_dispatch` 派发具名子代理；根会话开启 Agent Team 时联动共享任务；`reuse:true` 复用；`battle_release` 释放）。
+4. 副指挥官：`battle_status` → `battle_brief` → `battle_dispatch(spawn: true)` 并行派发低耦合批次（执行者作为具名子代理（Agent Team 成员）+ 可选共享任务），
    高耦合批次亲自在 worktree 单刷；每个修复跑 `battle_probe`，关键修复跑 `battle_mutation`。
 5. 副指挥官：`battle_merge`（merge --no-ff + 逐批验收）→ `battle_report` 呈交战报。
 6. 主指挥官：`battle_audit` 机械审计 → `battle_seal` 结案（REJECT 则按阻断项打回）。
@@ -357,12 +352,12 @@ battle_audit(campaign="20261110151719-745f")
 
 - **主指挥官不再挂通用 `subagent`（“创建子智能体”）**：battle-commander 预设的 `tool-subagent` 行已移除；
   唯一委派入口是主指挥官专用工具 `battle_delegate`，它固定用 `battle-lead` 预设启动副指挥官（独立预设置子代理）。
-- **团队优先写进提示词**：主指挥官要求副指挥官派发低耦合批次时**优先创建/复用智能体团队**
-  （`battle_dispatch` 默认 durable teammate + 共享任务；`reuse:true` 复用 inactive 成员；`battle_release` 释放），
-  只有 Team 服务不可用或显式 `mode:"subagent"` 才回退子代理。
-- **为什么主指挥官不直接“创建队友”**：DSH 0.2.2 的 Agent Team teammate 只继承调用者预设，不能单独指定
-  `battle-lead`。在主指挥官会话里 `spawn_teammate` 只会得到一个同样没有文件/命令工具的盲态 agent，
-  无法承担副指挥官工作；因此主指挥官→副指挥官走 `battle_delegate`，Agent Team 优先发生在副指挥官→批次执行者。
+- **团队优先写进提示词**：主指挥官要求副指挥官派发低耦合批次时**优先派发具名子代理（Agent Team 成员）**
+  （根会话开启 Agent Teams 时联动共享任务；`reuse:true` 复用 inactive 成员；`battle_release` 释放），
+  只有用户明确要求时才用 `mode:"subagent"` 回退匿名子代理。
+- **为什么主指挥官不直接“创建队友”**：主指挥官的委派入口固定为 `battle_delegate`，确保副指挥官总是以
+  `battle-lead` 预设运行且信息防火墙不被绕过；Agent Team 成员管理发生在副指挥官→批次执行者这一层。
+  DSH 0.2.2-rc.5 起副指挥官与执行者都可由 `startActivation` 直接指定预设。
 
 ### 中断与后台化（0.9.0）
 
@@ -450,7 +445,7 @@ dsh-battle-tiers/
 ├── src/
 │   ├── core.js       # 纯 Node 核心引擎（状态机 / git / 证据 / 审计 / 结案）
 │   ├── prompts.js    # 三个角色预设 + 人格提示词
-│   └── index.js      # DSH 插件入口：13 个 battle_* 工具 + 运行时注册预设
+│   └── index.js      # DSH 插件入口：14 个 battle_* 工具 + 运行时注册预设
 ├── lib/              # 构建产物（注入时读取）
 ├── scripts/build.sh  # node --check + 拷贝 + 依赖 junction
 ├── test/e2e.mjs      # 核心引擎端到端自测（临时 git 仓库）
@@ -497,9 +492,9 @@ dsh-battle-tiers/
   不要把不可信提示词交给它。
 - **revert 的 `paths` 必须只含实现文件**：若包含测试文件，反向应用会连测试一起移除，结论失真；
   纯新增多文件批次请用 `strategy:"logic"` + `mutations`（`find` 必须在该文件中恰好出现一次）。
-- **teammate 继承派发者组合**：Agent Teams 的 `spawnTeammate` 不支持 per-child 预设选择，批次执行者会继承
-  副指挥官（或当前会话）的工具组合；身份靠派发提示词约束（只做批次、不派发、不合流）。需要独立
-  `battle-worker` 预设时用 `battle_dispatch(mode:"subagent")`。
+- **批次执行者使用独立 battle-worker 预设（0.2.2-rc.5+）**：由 `startActivation({agentPreset:"battle-worker"})`
+  启动，不再继承副指挥官工具组合；worker/lead 预设显式挂载 subagent 控制工具与 Agent Team 任务工具。
+  旧版 DSH teammate 仍会继承派发者组合，此时需要独立预设可用 `mode:"subagent"`。
 - **探针默认 shell**：Windows 上默认走系统 shell（cmd）；需要 bash 语义时在 `battle_init` 的批次里
   设 `shell: "bash"`，或单次 `battle_probe(shell:"bash")`。批次也可设 `command_prefix`（如 `chcp 65001>nul &&`）与 `env`。
 - **合流失败不自动回滚**：冲突会 `merge --abort`；合流后验收失败会保留 merge commit 并停止，

@@ -22,3 +22,4 @@ dist/
 .requirements-repo/
 .delegation-repo/
 .idlist-repo/
+.rc5-repo/

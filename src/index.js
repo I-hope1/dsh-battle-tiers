@@ -127,9 +127,83 @@ export function apply(ctx, config) {
     return batch
   }
 
-  /** Agent Teams 服务（可选）：存在时把批次执行者派成 durable teammate。 */
+  /** Agent Teams 服务（可选）：共享任务板。DSH 0.2.2-rc.5 起成员就是具名子代理，不再有创建/名单 API。 */
   const teamService = () => {
     try { return ctx.get('agentTeams') } catch { return undefined }
+  }
+
+  /**
+   * DSH 0.2.2-rc.5 的 subagents 服务：`startActivation` 的入参从嵌套 `request` 改为扁平字段，
+   * 并用 `listDescendants` 取代 Team 的 `listMembers`，用 Activation.dispose() 取代
+   * `drainChildren`。按服务形态做特性探测，同一份插件兼容旧版（0.2.2-rc.1 一类）与新版。
+   */
+  const isModernSubagents = () => {
+    try { return !!ctx.subagents && typeof ctx.subagents.listDescendants === 'function' } catch { return false }
+  }
+  /** 本进程创建的子代理 Activation 句柄：新版 DSH 只能通过它精确释放运行时。 */
+  const childActivations = new Map()
+  const rememberActivation = (activation) => {
+    if (!activation || typeof activation !== 'object') return
+    try { activation.result?.catch(() => {}) } catch { /* 忽略不可观察的结果 */ }
+    if (activation.childId) childActivations.set(activation.childId, activation)
+  }
+  /** 启动子代理：新版扁平 spec，旧版保持 `request` 包装。 */
+  const startChild = async ({ label, name, request, signal }) => {
+    const spec = isModernSubagents()
+      ? { provider: 'spawn', label, ...(name ? { name } : {}), ...request, delivery: 'parent', signal }
+      : { provider: 'spawn', label, request, delivery: 'parent', signal }
+    const activation = await ctx.subagents.startActivation(spec)
+    rememberActivation(activation)
+    return activation
+  }
+  /** 释放子代理运行时：新版仅能 dispose 本进程持有的 Activation；旧版走 drainChildren。 */
+  const releaseChildIds = async (caller, ids) => {
+    const unique = [...new Set((ids ?? []).filter(Boolean))]
+    const released = []
+    const failures = []
+    const unavailable = []
+    if (isModernSubagents()) {
+      for (const id of unique) {
+        const activation = childActivations.get(id)
+        if (!activation || typeof activation.dispose !== 'function') {
+          unavailable.push(id)
+          continue
+        }
+        try {
+          await activation.dispose()
+          childActivations.delete(id)
+          released.push(id)
+        } catch (error) {
+          failures.push(`${id}: ${messageOf(error)}`)
+        }
+      }
+      return { released, failures, unavailable, modern: true }
+    }
+    if (unique.length > 0) {
+      try {
+        await ctx.subagents.drainChildren(caller, unique)
+        released.push(...unique)
+      } catch (error) {
+        failures.push(messageOf(error))
+      }
+    }
+    return { released, failures, unavailable, modern: false }
+  }
+  const rootOf = (agent) => {
+    try { return ctx.subagents.rootOf(agent) } catch { return agent }
+  }
+  /** 团队复用池：按 id 优先、name 兜底，持久化 teamWorkers。 */
+  const rememberWorker = (campaign, name, id, batchId) => {
+    campaign.teamWorkers = Array.isArray(campaign.teamWorkers) ? campaign.teamWorkers : []
+    let worker = id ? campaign.teamWorkers.find((item) => item.id === id) : undefined
+    if (!worker) worker = campaign.teamWorkers.find((item) => item.name === name)
+    if (!worker) {
+      campaign.teamWorkers.push({ name, id: id ?? null, createdAt: new Date().toISOString(), batches: [batchId] })
+      return
+    }
+    worker.name = name
+    if (id && !worker.id) worker.id = id
+    if (!worker.batches.includes(batchId)) worker.batches.push(batchId)
   }
 
   /** DSH jobs 服务（可选）：存在时长操作超时转后台 job，可 job_output / job_kill。 */
@@ -326,7 +400,7 @@ export function apply(ctx, config) {
   // ── 4. 派发（worktree 隔离 + 团队成员 / 子代理）──────────────
   register({
     name: 'battle_dispatch',
-    description: '【副指挥官】为低耦合批次创建隔离 Git worktree 与 agent/batch-* 分支、写入 BRIEF；spawn=true（默认）时优先拉起 durable 团队成员（Agent Team teammate，可 list_agents/send_message/wait_agent/interrupt 管理，并自动建共享任务；reuse:true 复用 inactive 成员），只有无 Team 服务或显式 mode:subagent 时回退 battle-worker 子代理。高耦合任务不要派发，亲自单刷。',
+    description: '【副指挥官】为低耦合批次创建隔离 Git worktree 与 agent/batch-* 分支、写入 BRIEF；spawn=true（默认）时拉起具名子代理（Agent Team 成员；可 list_agents/send_message/wait_agent/interrupt 管理）。DSH 0.2.2-rc.5 起成员即具名子代理：根会话开启 Agent Teams 时同时创建共享任务并指派给成员，未开启则只拉成员不建任务；reuse:true 复用 inactive 成员；显式 mode:subagent 回退普通（匿名）battle-worker 子代理。高耦合任务不要派发，亲自单刷。',
     parameters: {
       batch: { type: 'string', description: '单批次 id' },
       batches: {
@@ -337,8 +411,8 @@ export function apply(ctx, config) {
         description: '多批次 id（并行派发）；也接受 JSON 字符串',
       },
       spawn: { type: 'boolean', description: '是否立即拉起执行者，默认 true' },
-      mode: { type: 'string', enum: ['auto', 'team', 'reuse', 'subagent'], description: 'auto（默认，优先团队成员）/ team / reuse（唤醒 inactive 成员复用，避免 roster 只增不减）/ subagent（旧行为）' },
-      reuse: { type: 'boolean', description: '复用当前 Team 中 inactive 的成员执行新批次（Agent Team roster 只增不减，8 个名额会满；默认 false）' },
+      mode: { type: 'string', enum: ['auto', 'team', 'reuse', 'subagent'], description: 'auto（默认，优先具名团队成员）/ team / reuse（唤醒 inactive 成员复用）/ subagent（普通匿名子代理）' },
+      reuse: { type: 'boolean', description: '复用当前 subagent 树中 inactive 的子代理成员执行新批次（默认 false）' },
       base: { type: 'string', description: '自定义 worktree 基线（commit/branch）' },
       campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       repo: { type: 'string' },
@@ -362,10 +436,15 @@ export function apply(ctx, config) {
       const reuse = args.reuse === true || mode === 'reuse'
       const spawned = []
       const team = teamService()
-      // lead / 默认派批次执行者，走 Team 才能进面板、可管理、可计数。
-      // （主指挥官在上方已被机械拒绝；副指挥官由 battle_delegate 以独立 battle-lead 预设创建。）
-      const canUseTeam = mode !== 'subagent' && team && typeof team.spawnTeammate === 'function'
-        && exec.agent
+      // lead / 默认派批次执行者。DSH 0.2.2-rc.5 起 Agent Team 成员就是具名子代理：
+      // - 根会话开启 Agent Teams 时建共享任务并指派（owner 用 Session id）；
+      // - 未开启时仍派具名成员，只是不建任务板（旧版 Team 的创建/名单 API 已移除）。
+      const modernSubagents = isModernSubagents()
+      const canUseOldTeam = mode !== 'subagent' && team && typeof team.spawnTeammate === 'function' && exec.agent
+      const teamModeOn = (() => {
+        if (!team) return false
+        try { return typeof team.isEnabled === 'function' ? team.isEnabled(exec.agent) === true : true } catch { return false }
+      })()
       if (spawn) {
         for (const item of results) {
           if (!item.ok) continue
@@ -374,25 +453,26 @@ export function apply(ctx, config) {
             spawned.push({ batchId: item.batchId, error: '当前调用没有 agent 上下文，无法拉起执行者；请改用 subagent 工具手动派发' })
             continue
           }
+          const leadId = exec.agent.id
           const memberPrompt = (name) => [
-            `你是智能体团队（Agent Team）成员 "${name}"，Team Lead 名为 lead，负责战役 ${campaign.id} 的批次 ${batch.id}（${batch.title}）。`,
+            `你是智能体团队（Agent Team）成员 "${name}"，负责战役 ${campaign.id} 的批次 ${batch.id}（${batch.title}）。`,
             `战役仓库（主仓库，禁止直接改）: ${repo}`,
             `本批次隔离工作目录（绝对路径，所有文件读写/命令都用它）: ${item.worktree}`,
             `战术指令包（第一步先读）: ${item.briefPath}`,
             batch.teamTaskId
-              ? `共享任务 id: ${batch.teamTaskId}（已指派给你；完成后用 team_task_update action:"complete" 结单，并 send_message 给 lead 摘要）`
-              : '完成后用 send_message 给 lead 发送 ≤15 行摘要。',
+              ? `共享任务 id: ${batch.teamTaskId}（已指派给你；完成后用 team_task_update action:"complete" 结单，并 send_message 给副指挥官摘要）`
+              : '完成后用 send_message 给副指挥官发送 ≤15 行摘要。',
+            `副指挥官（本次战役的 lead）会话 id: ${leadId}；send_message 的 agent_id 填它（不要发给根会话 lead）。`,
             `工作方式：所有文件操作用绝对路径 ${item.worktree}/...；battle_probe / battle_mutation 传 batch:"${batch.id}" + repo:"${repo}"（默认就在该 worktree 运行）；bash 命令用 workdir/cwd 指向 worktree；每条 acceptance 都要真实跑。`,
             '用 battle_probe 记录真实证据；关键修复用 battle_mutation 做变异检查；所有 probe/mutation 写 note。',
             '禁止在主仓库直接改文件、禁止切换/合并分支、禁止触碰其他批次 worktree、禁止粘贴大段源码或原始日志。',
-            '完成后按 BRIEF 的汇报格式给 lead 发 ≤15 行摘要（改动文件 / commit / 验收退出码 / 变异结论 / 风险）。',
+            '完成后按 BRIEF 的汇报格式给副指挥官发 ≤15 行摘要（改动文件 / commit / 验收退出码 / 变异结论 / 风险）。',
           ].join('\n')
 
           const spawnSubagent = async () => {
             // 主指挥官派副指挥官（battle-lead，独立预设）；其余角色派批次执行者（battle-worker）。
             const childPreset = callerPreset === 'battle-commander' ? 'battle-lead' : 'battle-worker'
-            const activation = await ctx.subagents.startActivation({
-              provider: 'spawn',
+            const activation = await startChild({
               label: `battle-${item.batchId}`,
               request: {
                 parent: exec.agent,
@@ -410,14 +490,13 @@ export function apply(ctx, config) {
                 cwd: item.worktree,
                 agentPreset: childPreset,
               },
-              delivery: 'parent',
               signal: exec.signal,
             })
             batch.spawnChildId = activation.childId
             spawned.push({ batchId: item.batchId, childId: activation.childId, via: 'subagent' })
           }
 
-          if (!canUseTeam) {
+          if (mode === 'subagent') {
             try {
               await spawnSubagent()
             } catch (error) {
@@ -427,9 +506,125 @@ export function apply(ctx, config) {
             continue
           }
 
-          // 团队成员（durable teammate）：出现在智能体团队面板，可管理、可计数。
+          if (canUseOldTeam) {
+            // ── 旧版 DSH（0.2.2-rc.1 一类）：Team 服务自带成员创建/名单 API ──
+            try {
+              if (!batch.teamTaskId) {
+                const task = await team.createTask(exec.agent, {
+                  subject: `批次 ${batch.id}: ${batch.title}`,
+                  description: `战役 ${campaign.id} · 隔离目录 ${item.worktree} · BRIEF ${item.briefPath} · 完成后 claim/complete`,
+                  writeScopes: batch.scope,
+                })
+                batch.teamTaskId = task.id
+              }
+              // 复用池：Team roster 只增不减，优先唤醒 inactive 成员执行新批次。
+              let reused = null
+              let reuseError = null
+              if (reuse) {
+                try {
+                  const members = team.listMembers(exec.agent)
+                  const busy = new Set(campaign.batches
+                    .filter((candidate) => candidate.teamMember && candidate.status === 'dispatched')
+                    .map((candidate) => candidate.teamMember))
+                  reused = members.find((candidate) => candidate.role === 'teammate'
+                    && candidate.status === 'inactive'
+                    && !busy.has(candidate.name)) ?? null
+                } catch { reused = null }
+              }
+              if (reused) {
+                try {
+                  await team.sendMessage(exec.agent, {
+                    target: reused.name,
+                    content: [{ type: 'text', text: memberPrompt(reused.name) }],
+                    signal: exec.signal,
+                  })
+                  batch.teamMember = reused.name
+                  batch.spawnChildId = reused.id ?? null
+                  campaign.teamWorkers = Array.isArray(campaign.teamWorkers) ? campaign.teamWorkers : []
+                  if (!campaign.teamWorkers.some((worker) => worker.name === reused.name)) {
+                    campaign.teamWorkers.push({ name: reused.name, id: reused.id ?? null, createdAt: new Date().toISOString(), batches: [batch.id] })
+                  } else {
+                    const worker = campaign.teamWorkers.find((candidate) => candidate.name === reused.name)
+                    if (!worker.batches.includes(batch.id)) worker.batches.push(batch.id)
+                  }
+                  if (batch.teamTaskId) {
+                    try {
+                      await team.updateTask(exec.agent, {
+                        taskId: batch.teamTaskId,
+                        expectedRevision: 1,
+                        action: 'reassign',
+                        owner: reused.name,
+                      })
+                    } catch { /* 指派失败不致命 */ }
+                  }
+                  spawned.push({ batchId: item.batchId, member: reused.name, taskId: batch.teamTaskId, via: 'reuse' })
+                  await core.saveCampaign(repo, campaign)
+                  continue
+                } catch (error) {
+                  // 复用失败（成员刚被唤醒/会话不可用等）→ 回退到新建成员
+                  reused = null
+                  reuseError = messageOf(error)
+                }
+              }
+              let name = `batch-${String(batch.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'x'}`
+              let member = null
+              for (let attempt = 0; attempt < 5; attempt += 1) {
+                const candidate = attempt === 0 ? name : `${name}-${attempt + 1}`
+                try {
+                  member = await team.spawnTeammate(exec.agent, {
+                    name: candidate,
+                    description: `执行战役 ${campaign.id} 批次 ${batch.id}: ${batch.title}`.slice(0, 200),
+                    prompt: [{ type: 'text', text: memberPrompt(candidate) }],
+                    context: 'fresh',
+                    provider: 'spawn',
+                    signal: exec.signal,
+                  })
+                  break
+                } catch (error) {
+                  if (!/already used|NAME_TAKEN/i.test(messageOf(error)) || attempt === 4) throw error
+                }
+              }
+              batch.teamMember = member.member.name
+              batch.spawnChildId = member.member.id ?? null
+              rememberWorker(campaign, member.member.name, member.member.id ?? null, batch.id)
+              if (batch.teamTaskId) {
+                try {
+                  await team.updateTask(exec.agent, {
+                    taskId: batch.teamTaskId,
+                    expectedRevision: 1,
+                    action: 'reassign',
+                    owner: member.member.name,
+                  })
+                } catch { /* 指派失败不致命：worker 可自行 claim */ }
+              }
+              spawned.push({
+                batchId: item.batchId,
+                member: member.member.name,
+                taskId: batch.teamTaskId,
+                via: 'team',
+                ...(reuseError ? { reuseFallback: reuseError } : {}),
+              })
+            } catch (error) {
+              const teamError = messageOf(error)
+              if (mode === 'team') {
+                spawned.push({ batchId: item.batchId, error: teamError, via: 'team' })
+              } else {
+                try {
+                  await spawnSubagent()
+                  const last = spawned[spawned.length - 1]
+                  if (last?.batchId === item.batchId) last.teamFallback = teamError
+                } catch (fallbackError) {
+                  spawned.push({ batchId: item.batchId, error: `team: ${teamError}；subagent: ${messageOf(fallbackError)}`, via: 'team' })
+                }
+              }
+            }
+            await core.saveCampaign(repo, campaign)
+            continue
+          }
+
+          // ── 新版 DSH（0.2.2-rc.5+）：成员=具名子代理；Team 只提供共享任务板 ──
           try {
-            if (!batch.teamTaskId) {
+            if (teamModeOn && team && typeof team.createTask === 'function' && !batch.teamTaskId) {
               const task = await team.createTask(exec.agent, {
                 subject: `批次 ${batch.id}: ${batch.title}`,
                 description: `战役 ${campaign.id} · 隔离目录 ${item.worktree} · BRIEF ${item.briefPath} · 完成后 claim/complete`,
@@ -437,91 +632,88 @@ export function apply(ctx, config) {
               })
               batch.teamTaskId = task.id
             }
-            // 复用池：Team roster 只增不减（平台无删除 API），优先唤醒 inactive 成员执行新批次。
             let reused = null
             let reuseError = null
             if (reuse) {
               try {
-                const members = team.listMembers(exec.agent)
-                const busy = new Set(campaign.batches
-                  .filter((candidate) => candidate.teamMember && candidate.status === 'dispatched')
-                  .map((candidate) => candidate.teamMember))
-                reused = members.find((candidate) => candidate.role === 'teammate'
-                  && candidate.status === 'inactive'
-                  && !busy.has(candidate.name)) ?? null
+                const root = rootOf(exec.agent)
+                const entries = await ctx.subagents.listDescendants(root.id, exec.signal)
+                const busyIds = new Set(campaign.batches
+                  .filter((candidate) => candidate.spawnChildId && candidate.status === 'dispatched')
+                  .map((candidate) => candidate.spawnChildId))
+                reused = entries.find((entry) => entry.kind === 'child'
+                  && entry.mode === 'continuable'
+                  && entry.activity === 'inactive'
+                  && entry.parentId === exec.agent.id
+                  && !busyIds.has(entry.id)) ?? null
               } catch { reused = null }
             }
             if (reused) {
               try {
-                await team.sendMessage(exec.agent, {
-                  target: reused.name,
-                  content: [{ type: 'text', text: memberPrompt(reused.name) }],
-                  signal: exec.signal,
-                })
-                batch.teamMember = reused.name
-                batch.spawnChildId = reused.id ?? null
-                campaign.teamWorkers = Array.isArray(campaign.teamWorkers) ? campaign.teamWorkers : []
-                if (!campaign.teamWorkers.some((worker) => worker.name === reused.name)) {
-                  campaign.teamWorkers.push({ name: reused.name, id: reused.id ?? null, createdAt: new Date().toISOString(), batches: [batch.id] })
-                } else {
-                  const worker = campaign.teamWorkers.find((candidate) => candidate.name === reused.name)
-                  if (!worker.batches.includes(batch.id)) worker.batches.push(batch.id)
-                }
+                const memberName = campaign.teamWorkers?.find((worker) => worker.id === reused.id)?.name
+                  ?? reused.path
+                  ?? String(reused.id)
+                await ctx.subagents.sendMessage(exec.agent, reused.id, [{ type: 'text', text: memberPrompt(memberName) }], { signal: exec.signal })
+                batch.teamMember = memberName
+                batch.spawnChildId = reused.id
+                rememberWorker(campaign, memberName, reused.id, batch.id)
                 if (batch.teamTaskId) {
                   try {
                     await team.updateTask(exec.agent, {
                       taskId: batch.teamTaskId,
                       expectedRevision: 1,
                       action: 'reassign',
-                      owner: reused.name,
+                      owner: reused.id,
                     })
                   } catch { /* 指派失败不致命 */ }
                 }
-                spawned.push({ batchId: item.batchId, member: reused.name, taskId: batch.teamTaskId, via: 'reuse' })
+                spawned.push({ batchId: item.batchId, member: memberName, taskId: batch.teamTaskId, via: 'reuse' })
+                await core.saveCampaign(repo, campaign)
                 continue
               } catch (error) {
-                // 复用失败（成员刚被唤醒/会话不可用等）→ 回退到新建成员
                 reused = null
                 reuseError = messageOf(error)
               }
             }
-            let name = `batch-${String(batch.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'x'}`
-            let member = null
+            const baseName = `batch-${String(batch.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'x'}`
+            let memberName = baseName
+            let activation = null
             for (let attempt = 0; attempt < 5; attempt += 1) {
-              const candidate = attempt === 0 ? name : `${name}-${attempt + 1}`
+              const candidate = attempt === 0 ? baseName : `${baseName}-${attempt + 1}`
               try {
-                member = await team.spawnTeammate(exec.agent, {
+                activation = await startChild({
+                  label: `battle-${item.batchId}`,
                   name: candidate,
-                  description: `执行战役 ${campaign.id} 批次 ${batch.id}: ${batch.title}`.slice(0, 200),
-                  prompt: [{ type: 'text', text: memberPrompt(candidate) }],
-                  context: 'fresh',
-                  provider: 'spawn',
+                  request: {
+                    parent: exec.agent,
+                    prompt: [{ type: 'text', text: memberPrompt(candidate) }],
+                    cwd: item.worktree,
+                    agentPreset: 'battle-worker',
+                  },
                   signal: exec.signal,
                 })
+                memberName = candidate
                 break
               } catch (error) {
-                if (!/already used|NAME_TAKEN/i.test(messageOf(error)) || attempt === 4) throw error
+                if (!/already used|DUPLICATE_AGENT_NAME|NAME_TAKEN|already exists/i.test(messageOf(error)) || attempt === 4) throw error
               }
             }
-            batch.teamMember = member.member.name
-            batch.spawnChildId = member.member.id ?? null
-            campaign.teamWorkers = Array.isArray(campaign.teamWorkers) ? campaign.teamWorkers : []
-            if (!campaign.teamWorkers.some((worker) => worker.name === member.member.name)) {
-              campaign.teamWorkers.push({ name: member.member.name, id: member.member.id ?? null, createdAt: new Date().toISOString(), batches: [batch.id] })
-            }
+            batch.teamMember = memberName
+            batch.spawnChildId = activation.childId
+            rememberWorker(campaign, memberName, activation.childId, batch.id)
             if (batch.teamTaskId) {
               try {
                 await team.updateTask(exec.agent, {
                   taskId: batch.teamTaskId,
                   expectedRevision: 1,
                   action: 'reassign',
-                  owner: member.member.name,
+                  owner: activation.childId,
                 })
               } catch { /* 指派失败不致命：worker 可自行 claim */ }
             }
             spawned.push({
               batchId: item.batchId,
-              member: member.member.name,
+              member: memberName,
               taskId: batch.teamTaskId,
               via: 'team',
               ...(reuseError ? { reuseFallback: reuseError } : {}),
@@ -540,9 +732,11 @@ export function apply(ctx, config) {
               }
             }
           }
+          await core.saveCampaign(repo, campaign)
         }
         await core.saveCampaign(repo, campaign)
       }
+
       const lines = ['## 派发结果']
       for (const item of results) {
         if (!item.ok) {
@@ -557,11 +751,14 @@ export function apply(ctx, config) {
         if (child?.reuseFallback) lines.push(`  · ⚠ 复用成员失败，已改为新建成员: ${child.reuseFallback}`)
         if (child?.teamFallback) lines.push(`  · ⚠ Team 派发失败，已回退子代理: ${child.teamFallback}`)
       }
-      lines.push('', spawn
-        ? (canUseTeam
+      const rosterNote = modernSubagents
+        ? (teamModeOn
+          ? '成员管理：list_agents 查看、send_message 指挥、wait_agent 等待、interrupt_agent 打断；共享任务已在任务板创建并指派（team_task_*）。battle_release 只能释放本次宿主进程内仍持有 Activation 的成员；后续派发用 reuse:true 复用 inactive 成员。'
+          : '成员管理：list_agents 查看、send_message 指挥、wait_agent 等待、interrupt_agent 打断；共享任务未启用（根会话未开启 Agent Teams，可在根会话模型菜单开启 Use Agent Teams 后重新派发）。battle_release 只能释放本次宿主进程内仍持有 Activation 的成员；后续派发用 reuse:true 复用 inactive 成员。')
+        : (canUseOldTeam
           ? '团队成员可管理：list_agents 查看、send_message 指挥、wait_agent 等待、interrupt_agent 打断；共享任务在智能体团队面板可见。完成后会通知 lead。注意：Agent Team roster 只增不减（平台无删除 API），成员名额会累积；后续派发用 reuse:true 复用 inactive 成员，或用 battle_release 释放运行时。'
           : '子代理完成后会收到完成通知；用 battle_status 跟踪，用 battle_probe 复核关键实证。')
-        : '未拉起执行者：请用 subagent 工具按 BRIEF 手动派发。')
+      lines.push('', spawn ? rosterNote : '未拉起执行者：请用 subagent 工具按 BRIEF 手动派发。')
       return lines.join('\n')
     },
   })
@@ -569,7 +766,7 @@ export function apply(ctx, config) {
   // ── 3.5 主指挥官委派副指挥官（唯一委派入口，替代通用 subagent）──
   register({
     name: 'battle_delegate',
-    description: '【主指挥官】创建副指挥官（固定 battle-lead 预设，独立预设置子代理）处理战役：主指挥官唯一允许的委派入口。副指挥官会优先用智能体团队（battle_dispatch 默认 durable teammate）派发批次执行者；通用“创建子智能体”已从主指挥官预设移除，不要绕过。',
+    description: '【主指挥官】创建副指挥官（固定 battle-lead 预设，独立预设置子代理）处理战役：主指挥官唯一允许的委派入口。副指挥官会优先用 battle_dispatch 派发具名子代理（Agent Team 成员；根会话开启 Agent Teams 时联动共享任务板）；通用“创建子智能体”已从主指挥官预设移除，不要绕过。',
     parameters: {
       campaign: { type: 'string', description: '战役 id（缺省=当前指针）；同仓库多战役并行时显式指定' },
       instruction: { type: 'string', description: '给副指挥官的追加要求（可选，如优先合流窗口/某批次）；不要粘贴源码' },
@@ -596,13 +793,12 @@ export function apply(ctx, config) {
         '不变量: ' + (campaign.invariants.length ? campaign.invariants.map((item) => item.id + '(' + item.statement + ')').join('；') : '(无)'),
         '公开入口: ' + ((campaign.entrypoints ?? []).length ? campaign.entrypoints.map((item) => item.id + '(' + item.statement + ')').join('；') : '(无)'),
         '第一步：battle_status(campaign="' + campaign.id + '") 读取批次、契约与缺口。',
-        '团队优先：低耦合批次用 battle_dispatch 派成 durable 智能体团队成员（默认 Team；可用 reuse:true 复用 inactive 成员；battle_release 释放），只有 Team 服务不可用才回退子代理；高耦合批次亲自单刷。',
+        '团队优先：低耦合批次用 battle_dispatch 派成具名子代理（智能体团队 Agent Team 成员；根会话开启 Agent Teams 时自动建共享任务）；可用 reuse:true 复用 inactive 成员，battle_release 释放本进程内持有的运行时；高耦合批次亲自单刷。',
         '证据门禁：每个公开入口必须有带 entrypoints:["EP1"] 的通过探针；关键修复做 battle_mutation；合流用 battle_merge(integration:true, union_cmd:"...")；最后 battle_report + battle_audit，REJECT 就按阻断项补齐。',
         '纪律：永不向主指挥官输出源码、diff 或原始日志；只给机制、证据、缺口、风险。先不要重新 battle_init（战役契约已由主指挥官建立）。',
         ...(instruction ? ['主指挥官追加要求: ' + instruction] : []),
       ].join('\n')
-      const activation = await ctx.subagents.startActivation({
-        provider: 'spawn',
+      const activation = await startChild({
         label: 'battle-lead ' + campaign.id,
         request: {
           parent: exec.agent,
@@ -610,14 +806,13 @@ export function apply(ctx, config) {
           cwd: repo,
           agentPreset: 'battle-lead',
         },
-        delivery: 'parent',
         signal: exec.signal,
       })
       return [
         '已创建副指挥官（battle-lead，独立预设置子代理）: ' + activation.childId,
         '- 战役: ' + campaign.id + ' · 仓库: ' + repo,
         '- 委派模式: battle_delegate（主指挥官唯一的委派入口；通用 subagent 不可用）',
-        '- 已要求其优先使用智能体团队（battle_dispatch 默认 team/reuse）派发批次执行者',
+        '- 已要求其优先派发具名团队成员（battle_dispatch；可用 reuse 复用 inactive 成员；根会话开启 Agent Teams 时联动共享任务板）',
         '- 等待其回报；收到后用 battle_status / battle_report / battle_audit 验收，不要下场改代码或跑测试',
       ].join('\n')
     },
@@ -965,7 +1160,7 @@ export function apply(ctx, config) {
   // ── 9.6 团队运行时释放 ───────────────────────────────────────
   register({
     name: 'battle_release',
-    description: '【副指挥官】释放 inactive 团队成员的运行时（subagents.drainChildren）：释放内存/Agent，但 DSH Agent Team 的 roster 只增不减、名额不会回收（平台无删除 API）；下次 send_message 会冷恢复。用于长会话或成员过多时。',
+    description: '【副指挥官】释放 inactive 子代理成员的运行时：DSH 0.2.2-rc.5 起只能 dispose 本宿主进程内经 startActivation 返回的 Activation（Team roster/按 id 释放 API 已移除）；旧版 DSH 走 subagents.drainChildren。释放后成员仍在 subagent catalog 中，下次 send_message 会冷恢复。',
     parameters: {
       member: { type: 'string', description: '成员名（可子串匹配；缺省=所有 inactive teammate）' },
       campaign: { type: 'string', description: '战役 id（缺省=当前指针）；仅用于输出上下文' },
@@ -977,13 +1172,48 @@ export function apply(ctx, config) {
       assertMainRepoCaller(exec, 'battle_release')
       let campaign = null
       try { campaign = load(repo, args.campaign) } catch { /* 无战役也可释放团队运行时 */ }
+      if (!exec.agent) return '当前调用没有 agent 上下文，无法释放子代理运行时。'
       const team = teamService()
-      if (!team || !exec.agent) return '当前会话没有 Agent Teams 服务，无需释放。'
+      const lines = [`## 团队运行时释放${campaign ? ` · ${campaign.id}` : ''}`]
+
+      if (isModernSubagents()) {
+        let entries = []
+        try {
+          const root = rootOf(exec.agent)
+          entries = (await ctx.subagents.listDescendants(root.id, exec.signal))
+            .filter((entry) => entry.kind === 'child'
+              && entry.mode === 'continuable'
+              && entry.parentId === exec.agent.id
+              && entry.activity === 'inactive')
+        } catch (error) {
+          lines.push(`- 读取 subagent 树失败: ${messageOf(error)}`)
+          return lines.join('\n')
+        }
+        const targets = args.member
+          ? entries.filter((entry) => entry.id === args.member
+            || (entry.path ?? entry.id) === args.member
+            || (entry.path ?? entry.id).includes(args.member))
+          : entries
+        if (targets.length === 0) {
+          lines.push('- 没有可释放的 inactive 子代理成员。')
+          return lines.join('\n')
+        }
+        const labels = new Map(targets.map((entry) => [entry.id, entry.path ?? entry.id]))
+        const release = await releaseChildIds(exec.agent, targets.map((entry) => entry.id))
+        lines.push(`- 已释放运行时: ${release.released.length ? release.released.map((id) => labels.get(id) ?? id).join(', ') : '(无)'}`)
+        if (release.unavailable.length) {
+          lines.push(`- 无 Activation 句柄（不是在本宿主进程经 battle_dispatch/startActivation 创建，或已重启/冷恢复过）: ${release.unavailable.map((id) => labels.get(id) ?? id).join(', ')}`)
+        }
+        if (release.failures.length) lines.push(`- 失败: ${release.failures.join(' | ')}`)
+        lines.push('- 说明: DSH 0.2.2-rc.5 已移除 Agent Team roster/按 id 释放 API；只有本进程内仍持有 Activation 的成员可释放，其余成员保留在 subagent catalog 中，可随时 send_message 冷恢复。成员名额不再固定受限（容量由 subagents.maxActiveSubagents 控制）。')
+        return lines.join('\n')
+      }
+
+      if (!team) return '当前会话没有 Agent Teams 服务，无需释放。'
       const members = team.listMembers(exec.agent).filter((member) => member.role === 'teammate' && member.status === 'inactive')
       const targets = args.member
         ? members.filter((member) => member.name === args.member || member.name.includes(args.member))
         : members
-      const lines = [`## 团队运行时释放${campaign ? ` · ${campaign.id}` : ''}`]
       if (targets.length === 0) {
         lines.push('- 没有可释放的 inactive 成员。')
         return lines.join('\n')
@@ -1028,8 +1258,17 @@ export function apply(ctx, config) {
       let releaseNote = null
       if (workerIds.length > 0 && exec.agent) {
         try {
-          await ctx.subagents.drainChildren(exec.agent, workerIds)
-          releaseNote = `已释放团队运行时: ${workerIds.length} 个成员（roster 仍占位，名额不回收）`
+          const release = await releaseChildIds(exec.agent, workerIds)
+          if (release.modern) {
+            const parts = [`已释放团队运行时: ${release.released.length} 个成员`]
+            if (release.unavailable.length) parts.push(`${release.unavailable.length} 个成员无本进程 Activation 句柄（随根会话关闭释放，未强制）`)
+            if (release.failures.length) parts.push(`释放失败: ${release.failures.join(' | ')}`)
+            releaseNote = parts.join('；')
+          } else if (release.failures.length) {
+            releaseNote = `团队运行时释放失败（不影响结案）: ${release.failures.join(' | ')}`
+          } else {
+            releaseNote = `已释放团队运行时: ${release.released.length} 个成员（roster 仍占位，名额不回收）`
+          }
         } catch (error) {
           releaseNote = `团队运行时释放失败（不影响结案）: ${messageOf(error)}`
         }
@@ -1074,7 +1313,17 @@ export function apply(ctx, config) {
       if (missing.length) lines.push(`- 缺失: ${missing.join(', ')}`)
       lines.push('', '工具: battle_init / battle_status / battle_brief / battle_delegate / battle_dispatch / battle_probe / battle_mutation / battle_invalidate / battle_release / battle_merge / battle_report / battle_audit / battle_seal')
       const team = teamService()
-      if (team && exec.agent) {
+      if (isModernSubagents() && exec.agent) {
+        try {
+          const root = rootOf(exec.agent)
+          const entries = await ctx.subagents.listDescendants(root.id)
+          const members = entries.filter((entry) => entry.kind === 'child' && entry.mode === 'continuable')
+          const inactive = members.filter((entry) => entry.activity === 'inactive').length
+          lines.push('', `团队 roster: ${members.length} 名子智能体（inactive ${inactive}）· DSH 0.2.2-rc.5 起成员即具名子代理、无固定名额；用 battle_dispatch(reuse:true) 复用 inactive 成员，battle_release 释放本进程 Activation 句柄`)
+        } catch (error) {
+          lines.push('', `团队 roster 读取失败: ${messageOf(error)}`)
+        }
+      } else if (team && exec.agent) {
         try {
           const members = team.listMembers(exec.agent)
           const teammates = members.filter((member) => member.role === 'teammate')

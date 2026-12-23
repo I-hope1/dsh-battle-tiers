@@ -52,11 +52,9 @@ for (const preset of PRESETS) {
 
   const rows = flatten(preset.plugins)
   const hasListAgentsRow = rows.some((row) => row.name === '@deepseek-ai/dsh-tool-subagent-control/list-agents')
-  if (preset.id === 'battle-worker') {
-    assert.equal(hasListAgentsRow, false, `${preset.id}: worker 不应挂 list-agents 子路径`)
-  } else {
-    assert.equal(hasListAgentsRow, hasListAgentsSubpath, `${preset.id}: list-agents 行必须与当前 DSH 版本能力一致（0.2.2 起移除子路径）`)
-  }
+  // 0.2.2-rc.5 起成员=具名子代理：worker 也需要 subagent 控制工具（send_message 回报 lead），
+  // 旧版 DSH 需额外挂 list-agents 子路径；两者都按当前安装能力对齐。
+  assert.equal(hasListAgentsRow, hasListAgentsSubpath, `${preset.id}: list-agents 行必须与当前 DSH 版本能力一致（0.2.2 起移除子路径）`)
   for (const id of COMPACTION_ROWS) {
     assert.ok(ids.includes(id), `${preset.id}: 缺少 compaction 行 ${id}（会话将没有 /compact）`)
   }
