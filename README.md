@@ -7,7 +7,7 @@
 **反幻觉是机械的**（探针退出码 + 输出哈希 + 变异检查 + 零信任审计），
 **隔离是真的**（Git worktree / `agent/batch-*` 分支 / merge train）。
 
-> **DSH 0.2.2-rc.5 兼容（0.10.4-dsh022rc5.6）**：适配 subagent 激活改为扁平参数、Agent Team 成员=具名子代理的新 API；修复 `battle_delegate`、`battle_dispatch`、`battle_release`、`battle_tiers_info`。旧版 DSH（0.2.2-rc.1 一类）仍走兼容路径。
+> **DSH 0.2.2-rc.5 兼容（0.10.4）**：适配 subagent 激活改为扁平参数、Agent Team 成员=具名子代理的新 API；修复 `battle_delegate`、`battle_dispatch`、`battle_release`、`battle_tiers_info`。旧版 DSH（0.2.2-rc.1 一类）仍走兼容路径。
 
 ---
 
@@ -131,7 +131,7 @@ Host 平面把这些行置为 disabled，由预设自己拥有，因此漏挂就
 
 ## 2. 安装与注入
 
-> 分享/离线安装：使用 `dist/dsh-battle-tiers-0.7.1.tgz`（或 `dist/dsh-battle-tiers-0.7.1-share.zip`），
+> 分享/离线安装：使用 Release 资产 `dsh-battle-tiers-0.10.4.tgz`（或 `dsh-battle-tiers-0.10.4-share.zip`），
 > 收件人按 [INSTALL.md](INSTALL.md) 安装；无需发布到 npm。
 
 两种装配方式（当前环境两者都已生效）：
@@ -238,7 +238,7 @@ battle_audit(campaign="20261110151719-745f")
 | `battle_merge` | 梯队合流 + 逐批验收；integration 模式先集成验证再更新基线分支（不要求主工作树切分支） | `batches[]?`, `integration?`, `union_cmd?`, `union_invariants?`, `union_label?` | 每批 merge commit / union 证据 / 失败点 |
 | `battle_report` | 生成 `docs(status)` 战报（含需求覆盖矩阵） | `accepted_debt[]?`（新战役：`{text, contract_impact:"none"|"violates"}`）, `replace_accepted_debt?`, `repo?`, `write?` | 压缩战报 markdown（§2.1 口径 / §3 需求覆盖矩阵 / §3.3 变异锚点 / §5.1 挂账债务） |
 | `battle_invalidate` | 作废不可信证据（保留记录，排除计数） | `evidence_id`, `reason`, `superseded_by?` | 作废后的记录摘要 |
-| `battle_release` | 释放 inactive 团队成员的运行时（roster 名额不回收） | `member?`, `campaign?` | 释放清单 + 平台限制说明 |
+| `battle_release` | 释放 inactive 子代理成员的运行时（0.2.2-rc.5 仅能 dispose 本进程 Activation 句柄；旧版走 drainChildren） | `member?`, `campaign?` | 释放清单 + 不可释放说明 |
 | `battle_audit` | 零信任机械审计 | `repo?` | PASS/REJECT + 阻断项 |
 | `battle_seal` | 审计通过后把战报提交到**基线分支** + 清 worktree | `cleanup?` | 目标分支 / commit / 清理清单 |
 | `battle_tiers_info` | 预设健康诊断 + 战役概览 | `repo?` | 预设 healthy/broken |
@@ -387,27 +387,8 @@ battle_audit(campaign="20261110151719-745f")
   （`test/`、`*.test.*`、`*Test.java` 等；批次可用 `test_paths` 补充声明），避免“改测试自证”。
 - **worker 物理门禁（best-effort）**：会话 cwd 落在 `.battle/worktrees/` 内时，`battle_init / dispatch /
   merge / report / audit / seal / invalidate / release` 一律拒绝；只允许 status/brief/probe/mutation。
-  注意：Agent Team 的 teammate 继承 lead 的 cwd（主仓库），此门禁只覆盖 cwd 确在 worktree 的 subagent 模式；
-  Team 模式仍靠派发提示词 + 共享任务约束。
-- **缓存判据更准**：探针记录 `worktreeHash`（HEAD + diff + status）。worktree 变过就不再仅凭耗时判缓存；
-  输出命中 Gradle `UP-TO-DATE` / `FROM-CACHE` 时直接标记缓存。
-- **盲态结构变更摘要**：战报 §2.2 与审计都输出 `git diff --numstat`（文件 +新增/-删除），
-  测试/构建/CI 文件改动标 `⚠` 并产生 `SENSITIVE_FILES` warning——主指挥官不需要读源码即可追问
-  “为什么 tests/ 改了 40 行/为什么 build.gradle 被改”。
-
-### 并发安全与机械门禁（0.8.0）
-
-- **证据台账并发安全**：每条证据写独立的 `evidence/items/<ev-id>.json`（唯一文件名 + 原子 rename），
-  不再读改写 `index.json`；Campaign 元数据用 `wx` 跨进程文件锁 + 原子 rename。
-  5 个进程 × 6 条探针并发写入的回归：30 条证据零丢失、JSON 完好、无残留锁（`test/concurrency.mjs`）。
-- **exclusive 批次**：`battle_init` 批次可设 `exclusive: true`（性能/排他测试）。该批次未完成前，
-  `battle_dispatch` 机械拒绝并行派发其他批次；含 exclusive 的批次必须单独派发。
-- **变异不许改测试**：`battle_mutation` 机械拒绝 `paths` / `mutations[].path` / patch 头里出现测试文件
-  （`test/`、`*.test.*`、`*Test.java` 等；批次可用 `test_paths` 补充声明），避免“改测试自证”。
-- **worker 物理门禁（best-effort）**：会话 cwd 落在 `.battle/worktrees/` 内时，`battle_init / dispatch /
-  merge / report / audit / seal / invalidate / release` 一律拒绝；只允许 status/brief/probe/mutation。
-  注意：Agent Team 的 teammate 继承 lead 的 cwd（主仓库），此门禁只覆盖 cwd 确在 worktree 的 subagent 模式；
-  Team 模式仍靠派发提示词 + 共享任务约束。
+  0.2.2-rc.5 起批次 worker 以独立 `battle-worker` 预设启动且 cwd 明确设为该批 worktree，门禁有效；
+  旧版 teammate 继承 lead 的 cwd（主仓库），仅覆盖 cwd 确在 worktree 的 subagent 模式。
 - **缓存判据更准**：探针记录 `worktreeHash`（HEAD + diff + status）。worktree 变过就不再仅凭耗时判缓存；
   输出命中 Gradle `UP-TO-DATE` / `FROM-CACHE` 时直接标记缓存。
 - **盲态结构变更摘要**：战报 §2.2 与审计都输出 `git diff --numstat`（文件 +新增/-删除），
@@ -459,6 +440,7 @@ dsh-battle-tiers/
 
 ## 7. 验收记录（本机实测）
 
+- **DSH 0.2.2-rc.5 兼容回归（0.10.4）**：`node test/rc5-subagents.mjs` → **ALL PASS**（扁平 SubagentActivationSpec、具名子代理、Team 任务未指派→worker claim、reuse、release、roster 读取、旧代 API 探测）；`npm test` 19 套全 PASS。本机 `battle_tiers_info`：三预设 healthy（6/14/11 行），roster 走 `listDescendants` 正常。
 - 核心引擎端到端：`node test/e2e.mjs` → **ALL PASS**（init → worktree → 修复前失败探针 →
   修复 → 通过探针 → 变异击杀 → 未合流审计 REJECT → merge → report → audit PASS → seal）。
 - 真实会话战役：`D:/Projects/battle-demo`，战役 `battle-20261107032809-e5e3`
