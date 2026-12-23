@@ -7,7 +7,7 @@
 **反幻觉是机械的**（探针退出码 + 输出哈希 + 变异检查 + 零信任审计），
 **隔离是真的**（Git worktree / `agent/batch-*` 分支 / merge train）。
 
-> **DSH 0.2.2-rc.5 兼容（0.10.4-dsh022rc5.4）**：适配 subagent 激活改为扁平参数、Agent Team 成员=具名子代理的新 API；修复 `battle_delegate`、`battle_dispatch`、`battle_release`、`battle_tiers_info`。旧版 DSH（0.2.2-rc.1 一类）仍走兼容路径。
+> **DSH 0.2.2-rc.5 兼容（0.10.4-dsh022rc5.5）**：适配 subagent 激活改为扁平参数、Agent Team 成员=具名子代理的新 API；修复 `battle_delegate`、`battle_dispatch`、`battle_release`、`battle_tiers_info`。旧版 DSH（0.2.2-rc.1 一类）仍走兼容路径。
 
 ---
 
@@ -74,10 +74,11 @@ DSH 0.2.2-rc.5 起 Agent Team 不再提供独立的 teammate 创建/名单 API�
 Team 只负责共享任务板。插件按 subagent 服务形态自动探测，兼容新旧两代 DSH：
 
 - **新版 DSH（0.2.2-rc.5+）**：`battle_dispatch(spawn:true)` 用扁平 `SubagentActivationSpec` 启动**具名子代理**
-  （`name: batch-<id>`，冲突自动加后缀），预设固定为 `battle-worker`。根会话开启「Use Agent Teams」时同步创建
-  共享任务（带 `write_scopes`）并把 `owner` 设为成员 Session id；未开启时仍派发具名成员，只是不建共享任务。
-  成员名 / 任务 id / Session id 记录在 `campaign.json`（`teamMember` / `teamTaskId` / `spawnChildId`），
-  `battle_status` 显示 `team:<name>`。
+  （`name: batch-<id>`，冲突自动加后缀，最长 32 字符），预设固定为 `battle-worker`。根会话开启「Use Agent Teams」
+  时同步创建共享任务（带 `write_scopes`），任务保持**未指派**，由 worker 用
+  `team_task_update action:"claim"` 领取（DSH 0.2.2-rc.5 只允许 root/Team Lead 做 `reassign`，副指挥官派发时不做指派）；
+  未开启时仍派发具名成员，只是不建共享任务。成员名 / 任务 id / Session id 记录在 `campaign.json`
+  （`teamMember` / `teamTaskId` / `spawnChildId`），`battle_status` 显示 `team:<name>`。
 - **管理**：worker 预设新增标准 subagent 控制工具（`list_agents` / `send_message` / `wait_agent` /
   `interrupt_agent`）；Agent Team 任务工具由 Host 平面已挂载的 `tool-agent-team` 提供（Team 模式开启时可见）。
   worker 汇报时用 `send_message({ agent: <副指挥官名字或 Session id> })`（树根 `lead` 是主指挥官，不能直接发
@@ -231,7 +232,7 @@ battle_audit(campaign="20261110151719-745f")
 | `battle_status` | 读战役状态/缺口 | `repo?` | markdown 摘要 |
 | `battle_brief` | 生成战术指令包 | `batch`, `repo?` | BRIEF 全文 + 路径 |
 | `battle_delegate` | 主指挥官唯一委派入口：创建副指挥官（固定 `battle-lead` 预设的独立子代理）；要求其优先用智能体团队派发批次 | `campaign?`, `instruction?`, `repo?` | childId + 委派说明 |
-| `battle_dispatch` | 建 worktree + 分支 + BRIEF；spawn 时**优先拉起 durable Team 成员**（无 Team 服务或 `mode:subagent` 才回退子代理），并自动建共享任务 | `batch`/`batches[]`, `spawn=true`, `mode?(auto/team/reuse/subagent)`, `base?` | 分支/worktree/成员名/任务 id |
+| `battle_dispatch` | 建 worktree + 分支 + BRIEF；spawn 时**优先拉起具名子代理（Agent Team 成员）**（显式 `mode:subagent` 才回退匿名子代理），Team 模式开启时自动建共享任务（成员 claim） | `batch`/`batches[]`, `spawn=true`, `mode?(auto/team/reuse/subagent)`, `base?` | 分支/worktree/成员名/任务 id |
 | `battle_probe` | 运行探针、记账；超时自动转后台 job | `cmd`, `batch?`, `cwd?`, `invariants?`, `entrypoints?`（验证的公开入口 id）, `expect_exit?`, `baseline?`, `timeout_ms?`, `background?`, `background_after_ms?`, `shell?`, `env?`, `fresh?`, `note?` | 退出码/哈希/分类（TERMINAL / BASELINE / harness-error / stale / dirty）/ 日志路径 / job id |
 | `battle_mutation` | 变异检查（revert 反向移除 / logic 确定性改写或 unified diff 补丁，逐 trial 判定） | `batch`, `test_cmd`, `strategy?`, `mutations[]?`（`{path,find,replace}` 或 `{patch|patchFile}`）, `patch?`（单条 diff/补丁文件路径）, `combine?`, `paths[]`（revert，仅实现文件）, `invariants?`, `base_commit?`, `env?`, `note?` | killed / 每个 trial 的退出码与变红行 / 不变量锚点 / 恢复校验 |
 | `battle_merge` | 梯队合流 + 逐批验收；integration 模式先集成验证再更新基线分支（不要求主工作树切分支） | `batches[]?`, `integration?`, `union_cmd?`, `union_invariants?`, `union_label?` | 每批 merge commit / union 证据 / 失败点 |

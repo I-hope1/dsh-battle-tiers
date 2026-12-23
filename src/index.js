@@ -1,7 +1,7 @@
 /**
  * dsh-battle-tiers 插件入口。
  *
- * 提供 12 个 battle_* 工具（战役 → 批次 → worktree → 证据 → 作废 → 合流 → 战报 → 审计 → 结案），
+ * 提供 14 个 battle_* 工具（战役 → 批次 → worktree → 证据 → 作废 → 合流 → 战报 → 审计 → 结案），
  * 并在宿主上运行时注册三层角色预设（battle-commander / battle-lead / battle-worker）。
  *
  * 设计约束：
@@ -85,6 +85,19 @@ function flattenPresetRows(rows) {
 const textOutput = {
   schema: { type: 'string' },
   render: (_args, value) => [{ type: 'text', text: String(value) }],
+}
+
+
+/** DSH 0.2.2 的模型可见节点名：小写字母/数字/连字符，1–32 字符，不能叫 lead。 */
+const AGENT_NAME_MAX = 32
+const batchAgentBaseName = (batchId) => {
+  const segment = String(batchId).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'x'
+  return `batch-${segment}`.slice(0, AGENT_NAME_MAX)
+}
+const batchAgentCandidate = (base, attempt) => {
+  if (attempt === 0) return base
+  const suffix = `-${attempt + 1}`
+  return `${base.slice(0, AGENT_NAME_MAX - suffix.length)}${suffix}`
 }
 
 export function apply(ctx, config) {
@@ -406,7 +419,7 @@ export function apply(ctx, config) {
   // ── 4. 派发（worktree 隔离 + 团队成员 / 子代理）──────────────
   register({
     name: 'battle_dispatch',
-    description: '【副指挥官】为低耦合批次创建隔离 Git worktree 与 agent/batch-* 分支、写入 BRIEF；spawn=true（默认）时拉起具名子代理（Agent Team 成员；可 list_agents/send_message/wait_agent/interrupt 管理）。DSH 0.2.2-rc.5 起成员即具名子代理：根会话开启 Agent Teams 时同时创建共享任务并指派给成员，未开启则只拉成员不建任务；reuse:true 复用 inactive 成员；显式 mode:subagent 回退普通（匿名）battle-worker 子代理。高耦合任务不要派发，亲自单刷。',
+    description: '【副指挥官】为低耦合批次创建隔离 Git worktree 与 agent/batch-* 分支、写入 BRIEF；spawn=true（默认）时拉起具名子代理（Agent Team 成员；可 list_agents/send_message/wait_agent/interrupt 管理）。DSH 0.2.2-rc.5 起成员即具名子代理：根会话开启 Agent Teams 时同时创建共享任务（成员 claim 领取），未开启则只拉成员不建任务；reuse:true 复用 inactive 成员；显式 mode:subagent 回退普通（匿名）battle-worker 子代理。高耦合任务不要派发，亲自单刷。',
     parameters: {
       batch: { type: 'string', description: '单批次 id' },
       batches: {
@@ -443,7 +456,7 @@ export function apply(ctx, config) {
       const spawned = []
       const team = teamService()
       // lead / 默认派批次执行者。DSH 0.2.2-rc.5 起 Agent Team 成员就是具名子代理：
-      // - 根会话开启 Agent Teams 时建共享任务并指派（owner 用 Session id）；
+      // - 根会话开启 Agent Teams 时建共享任务（未指派，由 worker 自己 claim；rc.5 只允许 root 做 reassign）；
       // - 未开启时仍派具名成员，只是不建任务板（旧版 Team 的创建/名单 API 已移除）。
       const modernSubagents = isModernSubagents()
       const canUseOldTeam = mode !== 'subagent' && team && typeof team.spawnTeammate === 'function' && exec.agent
@@ -460,18 +473,23 @@ export function apply(ctx, config) {
             continue
           }
           const leadId = exec.agent.id
-          const leadRef = (() => {
-            try { return ctx.subagents.namesOf(exec.agent).self } catch { return leadId }
-          })()
-          const memberPrompt = (name) => [
+          const leadRef = modernSubagents
+            ? (() => { try { return ctx.subagents.namesOf(exec.agent).self } catch { return leadId } })()
+            : leadId
+          const reportHint = modernSubagents
+            ? `副指挥官（本次战役的 lead）: name="${leadRef}", id=${leadId}；给副指挥官汇报用 send_message({ agent: "${leadRef}", message: "..." })，不要发给根会话 "lead"（那是主指挥官）。`
+            : `副指挥官（本次战役的 lead）会话 id: ${leadId}；给副指挥官汇报用 send_message({ agent_id: "${leadId}", message: "..." })。`
+          const memberPrompt = (name, taskAssignment = 'assigned') => [
             `你是智能体团队（Agent Team）成员 "${name}"，负责战役 ${campaign.id} 的批次 ${batch.id}（${batch.title}）。`,
             `战役仓库（主仓库，禁止直接改）: ${repo}`,
             `本批次隔离工作目录（绝对路径，所有文件读写/命令都用它）: ${item.worktree}`,
             `战术指令包（第一步先读）: ${item.briefPath}`,
-            batch.teamTaskId
-              ? `共享任务 id: ${batch.teamTaskId}（已指派给你；完成后用 team_task_update action:"complete" 结单，并 send_message 给副指挥官摘要）`
+            batch.teamTaskId && (taskAssignment !== 'claim' || teamModeOn)
+              ? (taskAssignment === 'claim'
+                ? `共享任务 id: ${batch.teamTaskId}（先用 team_task_list 查看状态；若未指派，先 team_task_update action:"claim" 领取，完成后 action:"complete" 结单，并 send_message 给副指挥官摘要）`
+                : `共享任务 id: ${batch.teamTaskId}（已指派给你；完成后用 team_task_update action:"complete" 结单，并 send_message 给副指挥官摘要）`)
               : '完成后用 send_message 给副指挥官发送 ≤15 行摘要。',
-            `副指挥官（本次战役的 lead）: name="${leadRef}", id=${leadId}；给副指挥官汇报用 send_message({ agent: "${leadRef}", message: "..." })，不要发给根会话 "lead"（那是主指挥官）。`,
+            reportHint,
             `工作方式：所有文件操作用绝对路径 ${item.worktree}/...；battle_probe / battle_mutation 传 batch:"${batch.id}" + repo:"${repo}"（默认就在该 worktree 运行）；bash 命令用 workdir/cwd 指向 worktree；每条 acceptance 都要真实跑。`,
             '用 battle_probe 记录真实证据；关键修复用 battle_mutation 做变异检查；所有 probe/mutation 写 note。',
             '禁止在主仓库直接改文件、禁止切换/合并分支、禁止触碰其他批次 worktree、禁止粘贴大段源码或原始日志。',
@@ -575,10 +593,10 @@ export function apply(ctx, config) {
                   reuseError = messageOf(error)
                 }
               }
-              let name = `batch-${String(batch.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'x'}`
+              const name = batchAgentBaseName(batch.id)
               let member = null
               for (let attempt = 0; attempt < 5; attempt += 1) {
-                const candidate = attempt === 0 ? name : `${name}-${attempt + 1}`
+                const candidate = batchAgentCandidate(name, attempt)
                 try {
                   member = await team.spawnTeammate(exec.agent, {
                     name: candidate,
@@ -662,20 +680,11 @@ export function apply(ctx, config) {
                 const memberName = campaign.teamWorkers?.find((worker) => worker.id === reused.id)?.name
                   ?? reused.path
                   ?? String(reused.id)
-                await ctx.subagents.sendMessage(exec.agent, reused.id, [{ type: 'text', text: memberPrompt(memberName) }], { signal: exec.signal })
+                await ctx.subagents.sendMessage(exec.agent, reused.id, [{ type: 'text', text: memberPrompt(memberName, 'claim') }], { signal: exec.signal })
                 batch.teamMember = memberName
                 batch.spawnChildId = reused.id
                 rememberWorker(campaign, memberName, reused.id, batch.id)
-                if (batch.teamTaskId) {
-                  try {
-                    await team.updateTask(exec.agent, {
-                      taskId: batch.teamTaskId,
-                      expectedRevision: 1,
-                      action: 'reassign',
-                      owner: reused.id,
-                    })
-                  } catch { /* 指派失败不致命 */ }
-                }
+                // rc.5 只允许 Team Lead(root) 做 reassign；任务保持未指派，由成员 claim。
                 spawned.push({ batchId: item.batchId, member: memberName, taskId: batch.teamTaskId, via: 'reuse' })
                 await core.saveCampaign(repo, campaign)
                 continue
@@ -684,18 +693,18 @@ export function apply(ctx, config) {
                 reuseError = messageOf(error)
               }
             }
-            const baseName = `batch-${String(batch.id).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'x'}`
+            const baseName = batchAgentBaseName(batch.id)
             let memberName = baseName
             let activation = null
             for (let attempt = 0; attempt < 5; attempt += 1) {
-              const candidate = attempt === 0 ? baseName : `${baseName}-${attempt + 1}`
+              const candidate = batchAgentCandidate(baseName, attempt)
               try {
                 activation = await startChild({
                   label: `battle-${item.batchId}`,
                   name: candidate,
                   request: {
                     parent: exec.agent,
-                    prompt: [{ type: 'text', text: memberPrompt(candidate) }],
+                    prompt: [{ type: 'text', text: memberPrompt(candidate, 'claim') }],
                     cwd: item.worktree,
                     agentPreset: 'battle-worker',
                   },
@@ -710,16 +719,7 @@ export function apply(ctx, config) {
             batch.teamMember = memberName
             batch.spawnChildId = activation.childId
             rememberWorker(campaign, memberName, activation.childId, batch.id)
-            if (batch.teamTaskId) {
-              try {
-                await team.updateTask(exec.agent, {
-                  taskId: batch.teamTaskId,
-                  expectedRevision: 1,
-                  action: 'reassign',
-                  owner: activation.childId,
-                })
-              } catch { /* 指派失败不致命：worker 可自行 claim */ }
-            }
+            // rc.5 只允许 Team Lead(root) 做 reassign；任务保持未指派，由成员 claim。
             spawned.push({
               batchId: item.batchId,
               member: memberName,
@@ -762,7 +762,7 @@ export function apply(ctx, config) {
       }
       const rosterNote = modernSubagents
         ? (teamModeOn
-          ? '成员管理：list_agents 查看、send_message 指挥、wait_agent 等待、interrupt_agent 打断；共享任务已在任务板创建并指派（team_task_*）。battle_release 只能释放本次宿主进程内仍持有 Activation 的成员；后续派发用 reuse:true 复用 inactive 成员。'
+          ? '成员管理：list_agents 查看、send_message 指挥、wait_agent 等待、interrupt_agent 打断；共享任务已在任务板创建（未指派，由成员 claim；team_task_*）。battle_release 只能释放本次宿主进程内仍持有 Activation 的成员；后续派发用 reuse:true 复用 inactive 成员。'
           : '成员管理：list_agents 查看、send_message 指挥、wait_agent 等待、interrupt_agent 打断；共享任务未启用（根会话未开启 Agent Teams，可在根会话模型菜单开启 Use Agent Teams 后重新派发）。battle_release 只能释放本次宿主进程内仍持有 Activation 的成员；后续派发用 reuse:true 复用 inactive 成员。')
         : (canUseOldTeam
           ? '团队成员可管理：list_agents 查看、send_message 指挥、wait_agent 等待、interrupt_agent 打断；共享任务在智能体团队面板可见。完成后会通知 lead。注意：Agent Team roster 只增不减（平台无删除 API），成员名额会累积；后续派发用 reuse:true 复用 inactive 成员，或用 battle_release 释放运行时。'

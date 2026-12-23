@@ -30,6 +30,7 @@ const startCalls = []
 const sendCalls = []
 const createCalls = []
 const updateCalls = []
+const updateAttempts = []
 const disposed = []
 let descendants = []
 let teamEnabled = false
@@ -42,6 +43,9 @@ const team = {
     return { id: `task-${createCalls.length}` }
   },
   updateTask: async (caller, request) => {
+    updateAttempts.push({ caller: caller.id, request })
+    // rc.5 规则：reassign 只能由 Team Lead（root）发起；battle-lead 不是 root。
+    if (request.action === 'reassign' && caller.id !== 'root-1') throw new Error('TEAM_LEAD_REQUIRED')
     updateCalls.push(request)
     return { revision: (request.expectedRevision ?? 1) + 1 }
   },
@@ -145,22 +149,24 @@ assert.equal(loaded.batches.find((batch) => batch.id === 'A').spawnChildId, 'chi
 assert.match(dispatchA, /batch-a/)
 console.log('✓ battle_dispatch（Team 关闭）：具名子代理 + 扁平 spec，不建任务')
 
-// 3) 开启 Agent Teams：建任务并用 Session id 指派
+// 3) 开启 Agent Teams：建共享任务但不 reassign（rc.5 root-only）；worker 自己 claim
 teamEnabled = true
 startCalls.length = 0
 const dispatchB = await tool('battle_dispatch').execute({ batch: 'B' }, exec)
 assert.equal(startCalls.length, 1)
 assert.equal(createCalls.length, 1, 'Team 开启时应创建共享任务')
 assert.match(createCalls[0].subject, /批次 B/)
-assert.equal(updateCalls.length, 1, '创建任务后应 reassign')
-assert.equal(updateCalls[0].action, 'reassign')
-assert.equal(updateCalls[0].owner, 'child-batch-b', 'owner 必须是成员 Session id，不是名字')
+assert.equal(updateAttempts.length, 0, 'battle-lead 不应调用 reassign（rc.5 会报 TEAM_LEAD_REQUIRED）')
+assert.equal(updateCalls.length, 0)
+const bSpec = startCalls[0]
+assert.match(bSpec.prompt[0].text, /team_task_update action:"claim"/, 'worker 提示词应要求先 claim')
+assert.doesNotMatch(bSpec.prompt[0].text, /已指派给你/)
 loaded = core.loadCampaign(ROOT)
 const batchB = loaded.batches.find((batch) => batch.id === 'B')
 assert.equal(batchB.teamTaskId, 'task-1')
 assert.equal(batchB.teamMember, 'batch-b')
 assert.match(dispatchB, /task-1/)
-console.log('✓ battle_dispatch（Team 开启）：createTask + reassign owner=Session id')
+console.log('✓ battle_dispatch（Team 开启）：createTask 保持未指派，worker 先 claim（不触发 root-only reassign）')
 
 // 4) reuse：唤醒 inactive 子代理，sendMessage 用 id，不新建 Activation
 teamEnabled = false
