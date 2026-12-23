@@ -7,7 +7,7 @@
 **反幻觉是机械的**（探针退出码 + 输出哈希 + 变异检查 + 零信任审计），
 **隔离是真的**（Git worktree / `agent/batch-*` 分支 / merge train）。
 
-> **DSH 0.2.2-rc.5 兼容（0.10.4-dsh022rc5.1）**：适配 subagent 激活改为扁平参数、Agent Team 成员=具名子代理的新 API；修复 `battle_delegate`、`battle_dispatch`、`battle_release`、`battle_tiers_info`。旧版 DSH（0.2.2-rc.1 一类）仍走兼容路径。
+> **DSH 0.2.2-rc.5 兼容（0.10.4-dsh022rc5.2）**：适配 subagent 激活改为扁平参数、Agent Team 成员=具名子代理的新 API；修复 `battle_delegate`、`battle_dispatch`、`battle_release`、`battle_tiers_info`。旧版 DSH（0.2.2-rc.1 一类）仍走兼容路径。
 
 ---
 
@@ -79,8 +79,8 @@ Team 只负责共享任务板。插件按 subagent 服务形态自动探测，�
   成员名 / 任务 id / Session id 记录在 `campaign.json`（`teamMember` / `teamTaskId` / `spawnChildId`），
   `battle_status` 显示 `team:<name>`。
 - **管理**：worker/lead 预设都挂载标准 subagent 控制工具（`list_agents` / `send_message` / `wait_agent` /
-  `interrupt_agent`）和 Agent Team 任务工具；worker 汇报时 `send_message` 的 `agent_id` 用副指挥官 Session id
-  （树根 `lead` 是主指挥官，不要发错）。
+  `interrupt_agent`）和 Agent Team 任务工具；worker 汇报时用 `send_message({ agent: <副指挥官名字或 Session id> })`
+  （树根 `lead` 是主指挥官，不能直接发 `lead`；派发提示词会写死副指挥官的名字与会话 id）。
 - **复用**：`battle_dispatch(reuse:true)` 经 `listDescendants` 找 inactive 的直接子代理，用
   `sendMessage(Session id)` 冷恢复复用，不新建 Activation 句柄。
 - **释放**：`battle_release(member?)` 仅能 `Activation.dispose()` 本宿主进程内由 `startActivation` 返回的成员；

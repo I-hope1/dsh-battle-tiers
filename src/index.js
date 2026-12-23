@@ -454,6 +454,9 @@ export function apply(ctx, config) {
             continue
           }
           const leadId = exec.agent.id
+          const leadRef = (() => {
+            try { return ctx.subagents.namesOf(exec.agent).self } catch { return leadId }
+          })()
           const memberPrompt = (name) => [
             `你是智能体团队（Agent Team）成员 "${name}"，负责战役 ${campaign.id} 的批次 ${batch.id}（${batch.title}）。`,
             `战役仓库（主仓库，禁止直接改）: ${repo}`,
@@ -462,7 +465,7 @@ export function apply(ctx, config) {
             batch.teamTaskId
               ? `共享任务 id: ${batch.teamTaskId}（已指派给你；完成后用 team_task_update action:"complete" 结单，并 send_message 给副指挥官摘要）`
               : '完成后用 send_message 给副指挥官发送 ≤15 行摘要。',
-            `副指挥官（本次战役的 lead）会话 id: ${leadId}；send_message 的 agent_id 填它（不要发给根会话 lead）。`,
+            `副指挥官（本次战役的 lead）: name="${leadRef}", id=${leadId}；给副指挥官汇报用 send_message({ agent: "${leadRef}", message: "..." })，不要发给根会话 "lead"（那是主指挥官）。`,
             `工作方式：所有文件操作用绝对路径 ${item.worktree}/...；battle_probe / battle_mutation 传 batch:"${batch.id}" + repo:"${repo}"（默认就在该 worktree 运行）；bash 命令用 workdir/cwd 指向 worktree；每条 acceptance 都要真实跑。`,
             '用 battle_probe 记录真实证据；关键修复用 battle_mutation 做变异检查；所有 probe/mutation 写 note。',
             '禁止在主仓库直接改文件、禁止切换/合并分支、禁止触碰其他批次 worktree、禁止粘贴大段源码或原始日志。',
