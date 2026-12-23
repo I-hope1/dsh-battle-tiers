@@ -175,9 +175,9 @@ const delegationRows = (childPreset) => [
   ...listAgentsRow,
 ]
 
-// DSH 0.2.2-rc.5 起成员=具名子代理：worker 需要标准 subagent 控制工具（list_agents / send_message 回报 lead），
-// 以及（Team 模式开启时可见的）Agent Team 任务板工具。
-const agentTeamRow = { id: 'tool-agent-team', name: '@deepseek-ai/dsh-tool-agent-team' }
+// DSH 0.2.2-rc.5 起成员=具名子代理：worker 需要标准 subagent 控制工具（list_agents / send_message 回报 lead）。
+// Agent Team 任务板工具由 Host 平面已挂载的 tool-agent-team 提供（Team 模式开启时对该 agent 可见），
+// 无需在预设里再挂一遍；旧版 DSH 没有该包名，重复挂载反而会让预设 broken。
 const workerControlRows = [
   { id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' },
   ...listAgentsRow,
@@ -197,7 +197,6 @@ export const PRESETS = [
       ...shellTools,
       todoTool(false),
       ...workerControlRows,
-      agentTeamRow,
     ],
   },
   {
@@ -214,7 +213,6 @@ export const PRESETS = [
       jobsTool,
       todoTool(true),
       ...delegationRows('battle-worker'),
-      agentTeamRow,
       askUserTool,
     ],
   },

@@ -7,7 +7,7 @@
 **反幻觉是机械的**（探针退出码 + 输出哈希 + 变异检查 + 零信任审计），
 **隔离是真的**（Git worktree / `agent/batch-*` 分支 / merge train）。
 
-> **DSH 0.2.2-rc.5 兼容（0.10.4-dsh022rc5.3）**：适配 subagent 激活改为扁平参数、Agent Team 成员=具名子代理的新 API；修复 `battle_delegate`、`battle_dispatch`、`battle_release`、`battle_tiers_info`。旧版 DSH（0.2.2-rc.1 一类）仍走兼容路径。
+> **DSH 0.2.2-rc.5 兼容（0.10.4-dsh022rc5.4）**：适配 subagent 激活改为扁平参数、Agent Team 成员=具名子代理的新 API；修复 `battle_delegate`、`battle_dispatch`、`battle_release`、`battle_tiers_info`。旧版 DSH（0.2.2-rc.1 一类）仍走兼容路径。
 
 ---
 
@@ -78,9 +78,10 @@ Team 只负责共享任务板。插件按 subagent 服务形态自动探测，�
   共享任务（带 `write_scopes`）并把 `owner` 设为成员 Session id；未开启时仍派发具名成员，只是不建共享任务。
   成员名 / 任务 id / Session id 记录在 `campaign.json`（`teamMember` / `teamTaskId` / `spawnChildId`），
   `battle_status` 显示 `team:<name>`。
-- **管理**：worker/lead 预设都挂载标准 subagent 控制工具（`list_agents` / `send_message` / `wait_agent` /
-  `interrupt_agent`）和 Agent Team 任务工具；worker 汇报时用 `send_message({ agent: <副指挥官名字或 Session id> })`
-  （树根 `lead` 是主指挥官，不能直接发 `lead`；派发提示词会写死副指挥官的名字与会话 id）。
+- **管理**：worker 预设新增标准 subagent 控制工具（`list_agents` / `send_message` / `wait_agent` /
+  `interrupt_agent`）；Agent Team 任务工具由 Host 平面已挂载的 `tool-agent-team` 提供（Team 模式开启时可见）。
+  worker 汇报时用 `send_message({ agent: <副指挥官名字或 Session id> })`（树根 `lead` 是主指挥官，不能直接发
+  `lead`；派发提示词会写死副指挥官的名字与会话 id）。
 - **复用**：`battle_dispatch(reuse:true)` 经 `listDescendants` 找 inactive 的直接子代理，用
   `sendMessage(Session id)` 冷恢复复用，不新建 Activation 句柄。
 - **释放**：`battle_release(member?)` 仅能 `Activation.dispose()` 本宿主进程内由 `startActivation` 返回的成员；
@@ -493,7 +494,7 @@ dsh-battle-tiers/
 - **revert 的 `paths` 必须只含实现文件**：若包含测试文件，反向应用会连测试一起移除，结论失真；
   纯新增多文件批次请用 `strategy:"logic"` + `mutations`（`find` 必须在该文件中恰好出现一次）。
 - **批次执行者使用独立 battle-worker 预设（0.2.2-rc.5+）**：由 `startActivation({agentPreset:"battle-worker"})`
-  启动，不再继承副指挥官工具组合；worker/lead 预设显式挂载 subagent 控制工具与 Agent Team 任务工具。
+  启动，不再继承副指挥官工具组合；worker 预设显式挂载 subagent 控制工具，Agent Team 任务工具由 Host 平面提供。
   旧版 DSH teammate 仍会继承派发者组合，此时需要独立预设可用 `mode:"subagent"`。
 - **探针默认 shell**：Windows 上默认走系统 shell（cmd）；需要 bash 语义时在 `battle_init` 的批次里
   设 `shell: "bash"`，或单次 `battle_probe(shell:"bash")`。批次也可设 `command_prefix`（如 `chcp 65001>nul &&`）与 `env`。

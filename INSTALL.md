@@ -9,7 +9,7 @@
 - 版本兼容：0.2.2 移除了 `@deepseek-ai/dsh-tool-subagent-control/list-agents` 子路径，
   0.7.1 起预设会按当前安装自动探测（0.2.1 挂子路径 / 0.2.2 用主入口），两个版本都能 healthy
 - **0.2.2-rc.5 兼容**：该版本把 `subagents.startActivation` 改为扁平参数，并移除 Agent Team 的
-  `spawnTeammate` / `listMembers` / `drainChildren`。本包 `0.10.4-dsh022rc5.3` 起自动探测新旧 API，
+  `spawnTeammate` / `listMembers` / `drainChildren`。本包 `0.10.4-dsh022rc5.4` 起自动探测新旧 API，
   同时修复 `battle_delegate` / `battle_dispatch` / `battle_release` / `battle_tiers_info`
 - 一个 **Git 仓库**（battle 需要 worktree / 分支 / merge；建议基线分支工作区干净）
 - 可选：Agent Teams（base 内置）——DSH 0.2.2-rc.5 起成员即具名子代理；根会话开启「Use Agent Teams」时
@@ -18,12 +18,12 @@
 
 ## 1. 安装（推荐：DSH 内 install_bundle）
 
-把 `dsh-battle-tiers-0.10.4-dsh022rc5.3.tgz` 放到本机任意路径，然后：
+把 `dsh-battle-tiers-0.10.4-dsh022rc5.4.tgz` 放到本机任意路径，然后：
 
 ```text
 plugin_manager(
   action = "install_bundle",
-  target = "<绝对路径>/dsh-battle-tiers-0.10.4-dsh022rc5.3.tgz"
+  target = "<绝对路径>/dsh-battle-tiers-0.10.4-dsh022rc5.4.tgz"
 )
 ```
 
@@ -34,7 +34,7 @@ plugin_manager(
 
 ```bash
 # 1) 装进 web profile（pnpm add）
-dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.10.4-dsh022rc5.3.tgz"
+dsh plugin --profile web add "<绝对路径>/dsh-battle-tiers-0.10.4-dsh022rc5.4.tgz"
 
 # 2) 选中组合包：编辑 ~/.dsh/profiles/web/package.json
 #    在 dsh.profile.bundles 数组里加入 "@dsh-external/dsh-battle-tiers"
@@ -49,7 +49,7 @@ dsh web
 
 ```bash
 mkdir -p ~/dsh-plugins
-tar -xzf dsh-battle-tiers-0.10.4-dsh022rc5.3.tgz -C ~/dsh-plugins
+tar -xzf dsh-battle-tiers-0.10.4-dsh022rc5.4.tgz -C ~/dsh-plugins
 # 解压得到 ~/dsh-plugins/package/
 ```
 
@@ -124,7 +124,7 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
   安装 0.7.1+ 即可（预设按版本自适应）。
 - 0.2.2-rc.5 上旧版（≤0.10.3）调用 `battle_delegate` 会报
   `Cannot read properties of undefined (reading 'id')`（嵌套 `request` 参数已废弃），
-  `battle_tiers_info` 会报 `team.listMembers is not a function`。安装 `0.10.4-dsh022rc5.3` 即可。
+  `battle_tiers_info` 会报 `team.listMembers is not a function`。安装 `0.10.4-dsh022rc5.4` 即可。
 - 修完后**重载插件或重启 `dsh web`，并新开一个会话**：预设组合在会话创建时挂载，旧会话保留旧组合。
 - 仍然失败时看 `battle_tiers_info`：healthy / BROKEN 会直接给出缺失行。
 
@@ -135,7 +135,7 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
   `battle_release` 只能 `Activation.dispose()` 本宿主进程内经 `startActivation` 创建的成员，
   重启/冷恢复过的成员没有句柄（DSH 已移除 `drainChildren`），随根会话关闭释放。
 - 批次执行者使用独立 **battle-worker** 预设（0.2.2-rc.5+），不再继承副指挥官工具组合；
-  worker/lead 预设显式挂载 subagent 控制工具与 Agent Team 任务工具。旧版 DSH 仍继承派发者组合，
+  worker 预设显式挂载 subagent 控制工具（Agent Team 任务工具由 Host 平面提供）。旧版 DSH 仍继承派发者组合，
   需要独立预设时用 `mode:"subagent"`。
 - **worker 物理门禁是 best-effort**：cwd 在 `.battle/worktrees/` 内会拒绝 lead 工具；新版 preset spawn
   会把 cwd 明确设为该批次 worktree，门禁有效；旧版 teammate 继承 lead 的 cwd（主仓库），仅靠提示词与共享任务约束。
@@ -166,7 +166,7 @@ dsh plugin --profile web remove @dsh-external/dsh-battle-tiers
 ## 8. 文件清单
 
 ```text
-dsh-battle-tiers-0.10.4-dsh022rc5.3.tgz   # 本安装包（npm tarball）
+dsh-battle-tiers-0.10.4-dsh022rc5.4.tgz   # 本安装包（npm tarball）
 INSTALL.md                   # 本文件
 SHA256SUMS                   # 校验和
 ```
