@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/dsh-battle-tiers",
-  "version": "0.10.4-dsh022rc5.5",
+  "version": "0.10.4-dsh022rc5.6",
   "description": "三层异构指挥体系：人类 → 主指挥官（盲态）→ 副指挥官（Tech Lead）→ 子代理。批次/不变量契约、Git worktree 隔离派发、实证探针与变异检查、合流列车、战报与零信任审计",
   "type": "module",
   "main": "./lib/index.js",
